@@ -27,13 +27,18 @@ impl TexturePool {
     }
 
     /// Advance the frame counter and drop pooled textures & cached globals that have
-    /// remained unused for more than `max_idle_frames` frames. Prevents unbounded VRAM
-    /// growth across animated battle effects of varying sizes.
-    pub fn end_frame(&mut self, max_idle_frames: u64) {
+    /// remained unused for more than `max_idle_frames` frames, while also capping excess
+    /// idle textures per bucket to `max_idle_per_bucket` immediately after peak spikes.
+    pub fn end_frame(&mut self, max_idle_frames: u64, max_idle_per_bucket: usize) {
         self.current_frame = self.current_frame.wrapping_add(1);
         let now = self.current_frame;
         self.pools.retain(|_, (last_used, pool)| {
             if now.saturating_sub(*last_used) <= max_idle_frames {
+                if let Ok(mut guard) = pool.available.lock()
+                    && guard.len() > max_idle_per_bucket
+                {
+                    guard.truncate(max_idle_per_bucket);
+                }
                 return true;
             }
             // Drop any idle GPU textures currently sitting in the pool; if no external
@@ -45,6 +50,22 @@ impl TexturePool {
         });
         self.globals_cache
             .retain(|_, (last_used, _)| now.saturating_sub(*last_used) <= max_idle_frames);
+    }
+
+    pub fn current_frame(&self) -> u64 {
+        self.current_frame
+    }
+
+    /// Immediately release all currently idle pooled textures and cached `Globals` buffers
+    /// (for example when the game window is minimized or occluded).
+    pub fn clear_idle(&mut self) {
+        self.pools.retain(|_, (_, pool)| {
+            if let Ok(mut guard) = pool.available.lock() {
+                guard.clear();
+            }
+            Arc::strong_count(&pool.available) > 1
+        });
+        self.globals_cache.clear();
     }
 
     pub fn get_texture(
@@ -175,6 +196,12 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         Self {
             available: Arc::new(Mutex::new(vec![])),
             constructor,
+        }
+    }
+
+    pub fn clear_idle(&self) {
+        if let Ok(mut guard) = self.available.lock() {
+            guard.clear();
         }
     }
 

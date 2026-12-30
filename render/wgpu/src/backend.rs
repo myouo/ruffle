@@ -441,6 +441,15 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }) => unreachable!("Buffer must be Borrowed as it was set to be Borrowed earlier"),
         }
     }
+
+    /// Immediately free all idle pooled GPU textures, offscreen filter targets,
+    /// `Globals` uniform caches, and staging readback buffers. Useful when the window
+    /// is minimized/occluded to minimize background VRAM footprint.
+    pub fn trim_idle_gpu_memory(&mut self) {
+        self.texture_pool.clear_idle();
+        self.offscreen_texture_pool.clear_idle();
+        self.offscreen_buffer_pool.clear_idle();
+    }
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
@@ -687,8 +696,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        self.offscreen_texture_pool = TexturePool::new();
-        self.texture_pool.end_frame(120);
+        // Reuse offscreen filter/CAB textures across frames with idle eviction + per-bucket cap
+        // instead of destroying and recreating GPU textures every single frame.
+        self.offscreen_texture_pool.end_frame(60, 2);
+        self.texture_pool.end_frame(120, 2);
+        if self.texture_pool.current_frame().is_multiple_of(120) {
+            self.offscreen_buffer_pool.clear_idle();
+        }
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
@@ -1251,7 +1265,9 @@ async fn request_device(
             label: None,
             required_features: features,
             required_limits: limits,
-            memory_hints: Default::default(),
+            // Use smaller Vulkan/DX12 sub-allocation slabs (8MB/4MB vs 128MB/64MB) to cut
+            // resident VRAM & host RAM footprint dramatically for 2D Flash workloads.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })

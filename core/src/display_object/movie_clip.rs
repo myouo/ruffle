@@ -2592,18 +2592,20 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             // PlaceObject tags execute at this time.
             // Note that this is NOT when constructors run; that happens later
             // after tags have executed.
-            let data = self.0.shared.get().swf_data.clone();
-            let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
+            if !self.0.queued_tags.borrow().is_empty() {
+                let data = self.0.shared.get().swf_data.clone();
+                let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
 
-            for (_, tag) in place_actions {
-                let mut reader = data.read_from(tag.tag_start);
-                let version = match tag.tag_type {
-                    QueuedTagAction::Place(v) => v,
-                    _ => unreachable!(),
-                };
+                for (_, tag) in place_actions {
+                    let mut reader = data.read_from(tag.tag_start);
+                    let version = match tag.tag_type {
+                        QueuedTagAction::Place(v) => v,
+                        _ => unreachable!(),
+                    };
 
-                if let Err(e) = self.place_object(context, &mut reader, version) {
-                    tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
+                    if let Err(e) = self.place_object(context, &mut reader, version) {
+                        tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
+                    }
                 }
             }
         }

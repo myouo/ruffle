@@ -577,12 +577,31 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         self.push_command(DrawCommand::SetMask(self.mask_state));
     }
 
-    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
+    fn render_alpha_mask(
+        &mut self,
+        mut maskee_commands: CommandList,
+        mut mask_commands: CommandList,
+    ) {
+        if maskee_commands.is_empty() || mask_commands.is_empty() {
+            return;
+        }
+
+        let (surf_w, surf_h, offset_x, offset_y) =
+            match compute_tight_alpha_mask_rect(&maskee_commands, &mask_commands, self.width, self.height) {
+                BlendRect::Empty => return,
+                BlendRect::FullScreen => (self.width, self.height, 0.0f32, 0.0f32),
+                BlendRect::Cropped { x, y, w, h } => {
+                    offset_command_list(&mut maskee_commands, -(x as f64), -(y as f64));
+                    offset_command_list(&mut mask_commands, -(x as f64), -(y as f64));
+                    (w, h, x as f32, y as f32)
+                }
+            };
+
         let surface = Surface::new(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            surf_w,
+            surf_h,
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
@@ -598,7 +617,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.texture_pool,
         );
         maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+        let matrix = Matrix {
+            a: maskee.width() as f32,
+            b: 0.0,
+            c: 0.0,
+            d: maskee.height() as f32,
+            tx: Twips::from_pixels(offset_x as f64),
+            ty: Twips::from_pixels(offset_y as f64),
+        };
         let maskee = maskee.take_color_texture();
 
         let mask = surface.draw_commands(
@@ -749,14 +775,7 @@ fn accumulate_command_bounds(
     true
 }
 
-fn compute_tight_blend_rect(commands: &CommandList, vp_w: u32, vp_h: u32) -> BlendRect {
-    if vp_w == 0 || vp_h == 0 {
-        return BlendRect::Empty;
-    }
-    let mut bounds = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    if !accumulate_command_bounds(commands, &mut bounds) {
-        return BlendRect::FullScreen;
-    }
+fn bucket_bounds_into_rect(bounds: (f32, f32, f32, f32), vp_w: u32, vp_h: u32) -> BlendRect {
     if !bounds.0.is_finite() || !bounds.2.is_finite() {
         return BlendRect::Empty;
     }
@@ -784,6 +803,50 @@ fn compute_tight_blend_rect(commands: &CommandList, vp_w: u32, vp_h: u32) -> Ble
     let x = min_x.min(vp_w.saturating_sub(w));
     let y = min_y.min(vp_h.saturating_sub(h));
     BlendRect::Cropped { x, y, w, h }
+}
+
+fn compute_tight_blend_rect(commands: &CommandList, vp_w: u32, vp_h: u32) -> BlendRect {
+    if vp_w == 0 || vp_h == 0 {
+        return BlendRect::Empty;
+    }
+    let mut bounds = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    if !accumulate_command_bounds(commands, &mut bounds) {
+        return BlendRect::FullScreen;
+    }
+    bucket_bounds_into_rect(bounds, vp_w, vp_h)
+}
+
+fn compute_tight_alpha_mask_rect(
+    maskee: &CommandList,
+    mask: &CommandList,
+    vp_w: u32,
+    vp_h: u32,
+) -> BlendRect {
+    if vp_w == 0 || vp_h == 0 {
+        return BlendRect::Empty;
+    }
+    let mut a = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let a_ok = accumulate_command_bounds(maskee, &mut a);
+    if a_ok && (!a.0.is_finite() || !a.2.is_finite()) {
+        return BlendRect::Empty;
+    }
+
+    let mut b = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let b_ok = accumulate_command_bounds(mask, &mut b);
+    if b_ok && (!b.0.is_finite() || !b.2.is_finite()) {
+        return BlendRect::Empty;
+    }
+
+    let effective = match (a_ok, b_ok) {
+        (true, true) => (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3)),
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => return BlendRect::FullScreen,
+    };
+    if effective.2 <= effective.0 || effective.3 <= effective.1 {
+        return BlendRect::Empty;
+    }
+    bucket_bounds_into_rect(effective, vp_w, vp_h)
 }
 
 fn offset_command_list(commands: &mut CommandList, dx_px: f64, dy_px: f64) {
