@@ -51,9 +51,20 @@ impl Surface {
             depth_or_array_layers: 1,
         };
 
+        // At high resolutions (> 2.5M pixels, e.g. 2K/4K/SSAA), native pixel density is already
+        // 2x-4x the Flash stage; cap default `High` MSAA from 4x to 2x to halve VRAM & fillrate
+        // while keeping explicit `Best`/`High8x8`/`High16x16` requests uncapped.
+        let requested_samples = if matches!(quality, StageQuality::High)
+            && (width as u64).saturating_mul(height as u64) >= 2_500_000
+        {
+            quality.sample_count().min(2)
+        } else {
+            quality.sample_count()
+        };
+
         let sample_count = supported_sample_count(
             &descriptors.adapter,
-            quality.sample_count(),
+            requested_samples,
             frame_buffer_format,
         );
         let pipelines = descriptors.pipelines(sample_count, frame_buffer_format);

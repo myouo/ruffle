@@ -316,6 +316,10 @@ impl CommandTarget {
         self.size.height
     }
 
+    pub fn mark_cleared(&self) {
+        let _ = self.color_needs_clear.set(false);
+    }
+
     pub fn ensure_cleared(&self, encoder: &mut wgpu::CommandEncoder) {
         if self.color_needs_clear.get().is_some() {
             return;

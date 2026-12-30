@@ -3,7 +3,7 @@ use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
 use crate::filters::{FilterSource, FilterVertex, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
 use crate::surface::target::CommandTarget;
-use crate::utils::SampleCountMap;
+use crate::utils::{SampleCountMap, run_copy_pipeline_linear};
 use bytemuck::{Pod, Zeroable};
 use std::sync::OnceLock;
 use swf::BlurFilter as BlurFilterArgs;
@@ -155,21 +155,59 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
-        if filter.num_passes() == 0
-            || (filter.blur_x.to_f32() <= 1.0 && filter.blur_y.to_f32() <= 1.0)
-        {
+        let orig_bx = filter.blur_x.to_f32().min(255.0);
+        let orig_by = filter.blur_y.to_f32().min(255.0);
+        if filter.num_passes() == 0 || (orig_bx <= 1.0 && orig_by <= 1.0) {
             return None;
         }
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
 
+        // At high resolutions (2K/4K/SSAA), stage scaling multiplies blur radii by 2x-4x and
+        // texture area by 4x-16x, turning O(radius) separable blur into up to 64x shader work.
+        // Independently downsample each axis with large blur radii using smooth hardware bilinear
+        // passes (2-stage 2x->2x for 4x to prevent aliasing), blur in reduced space, then upsample.
+        let is_full_texture = sample_count == 1
+            && source.point == (0, 0)
+            && source.size == (source.texture.width(), source.texture.height());
+        let (ds_x, ds_y) = if is_full_texture {
+            let dx = if orig_bx > 48.0 && source.size.0 >= 128 {
+                4u32
+            } else if orig_bx > 16.0 && source.size.0 >= 64 {
+                2u32
+            } else {
+                1u32
+            };
+            let dy = if orig_by > 48.0 && source.size.1 >= 128 {
+                4u32
+            } else if orig_by > 16.0 && source.size.1 >= 64 {
+                2u32
+            } else {
+                1u32
+            };
+            (dx, dy)
+        } else {
+            (1, 1)
+        };
+        let use_downsample = ds_x > 1 || ds_y > 1;
+        let (work_w, work_h) = if use_downsample {
+            (
+                (source.size.0 / ds_x).max(16),
+                (source.size.1 / ds_y).max(16),
+            )
+        } else {
+            source.size
+        };
+        let eff_bx = orig_bx * (work_w as f32 / source.size.0.max(1) as f32);
+        let eff_by = orig_by * (work_h as f32 / source.size.1.max(1) as f32);
+
         let mut flip = CommandTarget::new(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
+                width: work_w,
+                height: work_h,
                 depth_or_array_layers: 1,
             },
             format,
@@ -181,8 +219,8 @@ impl BlurFilter {
             descriptors,
             texture_pool,
             wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
+                width: work_w,
+                height: work_h,
                 depth_or_array_layers: 1,
             },
             format,
@@ -191,26 +229,80 @@ impl BlurFilter {
             draw_encoder,
         );
 
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
-
         let source_view = source.texture.create_view(&Default::default());
-        let mut first = true;
+        let mut first = if use_downsample {
+            if ds_x == 4 || ds_y == 4 {
+                // Two-stage 2x -> 2x bilinear downsample avoids undersampling shimmer.
+                let mid_w = if ds_x >= 2 {
+                    (source.size.0 / 2).max(work_w)
+                } else {
+                    source.size.0
+                };
+                let mid_h = if ds_y >= 2 {
+                    (source.size.1 / 2).max(work_h)
+                } else {
+                    source.size.1
+                };
+                let mid = CommandTarget::new(
+                    descriptors,
+                    texture_pool,
+                    wgpu::Extent3d {
+                        width: mid_w,
+                        height: mid_h,
+                        depth_or_array_layers: 1,
+                    },
+                    format,
+                    1,
+                    RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                    draw_encoder,
+                );
+                run_copy_pipeline_linear(
+                    descriptors,
+                    format,
+                    mid.color_view(),
+                    &source_view,
+                    1,
+                    draw_encoder,
+                );
+                mid.mark_cleared();
+                run_copy_pipeline_linear(
+                    descriptors,
+                    format,
+                    flip.color_view(),
+                    mid.color_view(),
+                    1,
+                    draw_encoder,
+                );
+                flip.mark_cleared();
+            } else {
+                run_copy_pipeline_linear(
+                    descriptors,
+                    format,
+                    flip.color_view(),
+                    &source_view,
+                    1,
+                    draw_encoder,
+                );
+                flip.mark_cleared();
+            }
+            false
+        } else {
+            staging_belt
+                .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
+                .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
+            true
+        };
+
+        let mut ran_any_pass = false;
         for _ in 0..(filter.num_passes() as usize) {
             for i in 0..2 {
                 let horizontal = i % 2 == 0;
-                let strength = if horizontal {
-                    filter.blur_x.to_f32()
-                } else {
-                    filter.blur_y.to_f32()
-                };
-                // Full width of the kernel (left edge to right edge)
-                let full_size = strength.min(255.0);
+                let full_size = if horizontal { eff_bx } else { eff_by }.min(255.0);
                 if full_size <= 1.0 {
                     // A width of 1 or less is a noop (it'd just sample itself and nothing else)
                     continue;
                 }
+                ran_any_pass = true;
 
                 let (previous_view, previous_vertices, previous_width, previous_height) = if first {
                     first = false;
@@ -288,9 +380,33 @@ impl BlurFilter {
             }
         }
 
-        if first {
+        if !ran_any_pass {
             // Nothing happened, don't return an empty unused texture
             None
+        } else if use_downsample {
+            let upsampled = CommandTarget::new(
+                descriptors,
+                texture_pool,
+                wgpu::Extent3d {
+                    width: source.size.0,
+                    height: source.size.1,
+                    depth_or_array_layers: 1,
+                },
+                format,
+                1,
+                RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                draw_encoder,
+            );
+            run_copy_pipeline_linear(
+                descriptors,
+                format,
+                upsampled.color_view(),
+                flip.color_view(),
+                1,
+                draw_encoder,
+            );
+            upsampled.mark_cleared();
+            Some(upsampled)
         } else {
             Some(flip)
         }

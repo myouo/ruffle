@@ -203,6 +203,29 @@ pub fn run_copy_pipeline(
     sample_count: u32,
     encoder: &mut CommandEncoder,
 ) {
+    run_copy_pipeline_with_smoothing(descriptors, format, frame_view, input, sample_count, false, encoder);
+}
+
+pub fn run_copy_pipeline_linear(
+    descriptors: &Descriptors,
+    format: wgpu::TextureFormat,
+    frame_view: &wgpu::TextureView,
+    input: &wgpu::TextureView,
+    sample_count: u32,
+    encoder: &mut CommandEncoder,
+) {
+    run_copy_pipeline_with_smoothing(descriptors, format, frame_view, input, sample_count, true, encoder);
+}
+
+fn run_copy_pipeline_with_smoothing(
+    descriptors: &Descriptors,
+    format: wgpu::TextureFormat,
+    frame_view: &wgpu::TextureView,
+    input: &wgpu::TextureView,
+    sample_count: u32,
+    smoothed: bool,
+    encoder: &mut CommandEncoder,
+) {
     let copy_bind_group = descriptors
         .device
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -215,7 +238,7 @@ pub fn run_copy_pipeline(
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(
-                        descriptors.bitmap_samplers.get_sampler(false, false),
+                        descriptors.bitmap_samplers.get_sampler(false, smoothed),
                     ),
                 },
             ],
