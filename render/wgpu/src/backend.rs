@@ -588,7 +588,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
-        for entry in cache_entries {
+        for mut entry in cache_entries {
             let texture = as_texture(&entry.handle);
             let surface = Surface::new(
                 &self.descriptors,
@@ -597,6 +597,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 texture.texture.height(),
                 wgpu::TextureFormat::Rgba8Unorm,
             );
+            // Strip unsupported filters (e.g. GradientGlowFilter) up front so entries with no
+            // supported filters skip the redundant color-matrix blit + copy-back RenderPasses.
+            entry.filters.retain(|f| {
+                let supported = self.is_filter_supported(f);
+                if !supported {
+                    crate::filters::warn_unsupported_filter(f);
+                }
+                supported
+            });
             if entry.filters.is_empty() {
                 surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
@@ -659,7 +668,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 run_copy_pipeline(
                     &self.descriptors,
                     texture.texture.format(),
-                    &texture.texture.create_view(&Default::default()),
+                    &texture.view,
                     target.color_view(),
                     target.color_texture().sample_count(),
                     &mut scope.scope("Copy filtered to CAB"),
@@ -830,6 +839,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        if commands.is_empty() {
+            return None;
+        }
         let texture = as_texture(&handle);
 
         let extent = wgpu::Extent3d {

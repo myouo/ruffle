@@ -206,9 +206,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn blend(&mut self, mut commands: CommandList, blend_mode: RenderBlendMode) {
-        if commands.is_empty() {
-            return;
-        }
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
@@ -228,10 +225,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             blend_type
         };
 
-        // For Trivial blends (`Screen`, `Add`, `Subtract`, `Layer`, `Normal`), allocate an
-        // offscreen surface sized to the tight screen-space bounding box of `commands` (rounded
-        // up to 32px buckets for high TexturePool reuse) instead of a full-screen texture!
+        // For Trivial blends (`Screen`, `Add`, `Subtract`, `Layer`, `Normal`), empty commands are
+        // a strict identity no-op (unlike `BlendMode::Alpha`, which clears parent alpha on empty).
+        // Allocate an offscreen surface sized to the tight screen-space bounding box of `commands`
+        // (rounded up to 32px buckets for high TexturePool reuse) instead of a full-screen texture!
         let (surf_w, surf_h, offset_x, offset_y) = if matches!(blend_type, BlendType::Trivial(_)) {
+            if commands.is_empty() {
+                return;
+            }
             match compute_tight_blend_rect(&commands, self.width, self.height) {
                 BlendRect::Empty => return,
                 BlendRect::FullScreen => (self.width, self.height, 0.0f32, 0.0f32),

@@ -277,25 +277,7 @@ impl Filters {
                 &filter,
             ),
             filter => {
-                static WARNED_FILTERS: LazyLock<Mutex<HashSet<&'static str>>> =
-                    LazyLock::new(Default::default);
-
-                let name = match filter {
-                    Filter::GradientGlowFilter(_) => "GradientGlowFilter",
-                    Filter::GradientBevelFilter(_) => "GradientBevelFilter",
-                    Filter::ConvolutionFilter(_) => "ConvolutionFilter",
-                    Filter::ColorMatrixFilter(_)
-                    | Filter::BlurFilter(_)
-                    | Filter::GlowFilter(_)
-                    | Filter::DropShadowFilter(_)
-                    | Filter::BevelFilter(_)
-                    | Filter::DisplacementMapFilter(_)
-                    | Filter::ShaderFilter(_) => unreachable!(),
-                };
-                // Only warn once per filter type
-                if WARNED_FILTERS.lock().unwrap().insert(name) {
-                    tracing::warn!("Unsupported filter {filter:?}");
-                }
+                warn_unsupported_filter(&filter);
                 None
             }
         };
@@ -318,6 +300,28 @@ impl Filters {
         // the background clear color applied)
         target.ensure_cleared(draw_encoder);
         target
+    }
+}
+
+pub(crate) fn warn_unsupported_filter(filter: &Filter) {
+    static WARNED_FILTERS: LazyLock<Mutex<HashSet<&'static str>>> =
+        LazyLock::new(Default::default);
+
+    let name = match filter {
+        Filter::GradientGlowFilter(_) => "GradientGlowFilter",
+        Filter::GradientBevelFilter(_) => "GradientBevelFilter",
+        Filter::ConvolutionFilter(_) => "ConvolutionFilter",
+        Filter::ColorMatrixFilter(_)
+        | Filter::BlurFilter(_)
+        | Filter::GlowFilter(_)
+        | Filter::DropShadowFilter(_)
+        | Filter::BevelFilter(_)
+        | Filter::DisplacementMapFilter(_)
+        | Filter::ShaderFilter(_) => return,
+    };
+    // Only warn once per filter type
+    if WARNED_FILTERS.lock().unwrap().insert(name) {
+        tracing::warn!("Unsupported filter {filter:?}");
     }
 }
 

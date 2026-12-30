@@ -173,14 +173,13 @@ impl GlowFilter {
             source,
             &filter.inner_blur_filter(),
         );
-        let blurred_texture = if let Some(blurred) = &blurred {
-            blurred.ensure_cleared(draw_encoder);
-            blurred.color_texture()
-        } else {
-            source.texture
-        };
         let source_view = source.texture.create_view(&Default::default());
-        let blurred_view = blurred_texture.create_view(&Default::default());
+        let blurred_view = if let Some(blurred) = &blurred {
+            blurred.ensure_cleared(draw_encoder);
+            blurred.color_view()
+        } else {
+            &source_view
+        };
 
         let target = CommandTarget::new(
             descriptors,
