@@ -11,7 +11,7 @@ use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::lines::{emulate_line, emulate_line_rect};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
@@ -205,20 +205,52 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 }
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
-    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
-        let surface = Surface::new(
-            self.descriptors,
-            self.quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+    fn blend(&mut self, mut commands: CommandList, blend_mode: RenderBlendMode) {
+        if commands.is_empty() {
+            return;
+        }
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
             self.nearest_layer
         };
         let blend_type = BlendType::from(blend_mode);
+
+        // We currently do not support shader blends in masks. In order not to
+        // break other parts of the scene, we just fall back to a normal blend.
+        //
+        // TODO Add support for shader blends in masks.
+        let is_shader_blend_in_mask =
+            self.mask_state.count > 0 && matches!(blend_type, BlendType::Shader(_));
+        let blend_type = if is_shader_blend_in_mask {
+            BlendType::Trivial(TrivialBlend::Normal)
+        } else {
+            blend_type
+        };
+
+        // For Trivial blends (`Screen`, `Add`, `Subtract`, `Layer`, `Normal`), allocate an
+        // offscreen surface sized to the tight screen-space bounding box of `commands` (rounded
+        // up to 32px buckets for high TexturePool reuse) instead of a full-screen texture!
+        let (surf_w, surf_h, offset_x, offset_y) = if matches!(blend_type, BlendType::Trivial(_)) {
+            match compute_tight_blend_rect(&commands, self.width, self.height) {
+                BlendRect::Empty => return,
+                BlendRect::FullScreen => (self.width, self.height, 0.0f32, 0.0f32),
+                BlendRect::Cropped { x, y, w, h } => {
+                    offset_command_list(&mut commands, -(x as f64), -(y as f64));
+                    (w, h, x as f32, y as f32)
+                }
+            }
+        } else {
+            (self.width, self.height, 0.0f32, 0.0f32)
+        };
+
+        let surface = Surface::new(
+            self.descriptors,
+            self.quality,
+            surf_w,
+            surf_h,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
         let clear_color = blend_type.default_color();
         let target = surface.draw_commands(
             RenderTargetMode::FreshWithColor(clear_color),
@@ -233,22 +265,17 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         );
         target.ensure_cleared(self.draw_encoder);
 
-        // We currently do not support shader blends in masks. In order not to
-        // break other parts of the scene, we just fall back to a normal blend.
-        //
-        // TODO Add support for shader blends in masks.
-        let is_shader_blend_in_mask =
-            self.mask_state.count > 0 && matches!(blend_type, BlendType::Shader(_));
-        let blend_type = if is_shader_blend_in_mask {
-            BlendType::Trivial(TrivialBlend::Normal)
-        } else {
-            blend_type
-        };
-
         match blend_type {
             BlendType::Trivial(blend_mode) => {
                 let transform = Transform {
-                    matrix: Matrix::scale(target.width() as f32, target.height() as f32),
+                    matrix: Matrix {
+                        a: target.width() as f32,
+                        b: 0.0,
+                        c: 0.0,
+                        d: target.height() as f32,
+                        tx: Twips::from_pixels(offset_x as f64),
+                        ty: Twips::from_pixels(offset_y as f64),
+                    },
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
@@ -628,5 +655,168 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 draw_offsets,
             },
         );
+    }
+}
+
+enum BlendRect {
+    Empty,
+    FullScreen,
+    Cropped { x: u32, y: u32, w: u32, h: u32 },
+}
+
+fn transform_rect_into_bounds(
+    matrix: &Matrix,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    pad: f32,
+    bounds: &mut (f32, f32, f32, f32),
+) {
+    let tx = matrix.tx.to_pixels() as f32;
+    let ty = matrix.ty.to_pixels() as f32;
+    for (lx, ly) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let sx = matrix.a * lx + matrix.c * ly + tx;
+        let sy = matrix.b * lx + matrix.d * ly + ty;
+        if sx.is_finite() && sy.is_finite() {
+            bounds.0 = bounds.0.min(sx - pad);
+            bounds.1 = bounds.1.min(sy - pad);
+            bounds.2 = bounds.2.max(sx + pad);
+            bounds.3 = bounds.3.max(sy + pad);
+        }
+    }
+}
+
+fn accumulate_command_bounds(
+    commands: &CommandList,
+    bounds: &mut (f32, f32, f32, f32),
+) -> bool {
+    for cmd in &commands.commands {
+        match cmd {
+            Command::RenderShape { shape, transform } => {
+                if transform.tz != 0.0 || transform.perspective_projection.is_some() {
+                    return false;
+                }
+                let Some((x0, y0, x1, y1)) = crate::mesh::as_mesh(shape).bounds else {
+                    continue;
+                };
+                transform_rect_into_bounds(&transform.matrix, x0, y0, x1, y1, 2.0, bounds);
+            }
+            Command::RenderBitmap {
+                transform, region, ..
+            } => {
+                if transform.tz != 0.0 || transform.perspective_projection.is_some() {
+                    return false;
+                }
+                transform_rect_into_bounds(
+                    &transform.matrix,
+                    0.0,
+                    0.0,
+                    region.width() as f32,
+                    region.height() as f32,
+                    2.0,
+                    bounds,
+                );
+            }
+            Command::DrawRect { matrix, .. }
+            | Command::DrawLine { matrix, .. }
+            | Command::DrawLineRect { matrix, .. } => {
+                transform_rect_into_bounds(matrix, 0.0, 0.0, 1.0, 1.0, 3.0, bounds);
+            }
+            Command::Blend(sub, mode) => {
+                // Complex/Shader nested blends read full-surface parent UVs; fall back safely.
+                if !matches!(BlendType::from(mode.clone()), BlendType::Trivial(_)) {
+                    return false;
+                }
+                if !accumulate_command_bounds(sub, bounds) {
+                    return false;
+                }
+            }
+            Command::RenderAlphaMask {
+                maskee_commands, ..
+            } => {
+                if !accumulate_command_bounds(maskee_commands, bounds) {
+                    return false;
+                }
+            }
+            Command::RenderStage3D { .. } => return false,
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => {}
+        }
+    }
+    true
+}
+
+fn compute_tight_blend_rect(commands: &CommandList, vp_w: u32, vp_h: u32) -> BlendRect {
+    if vp_w == 0 || vp_h == 0 {
+        return BlendRect::Empty;
+    }
+    let mut bounds = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    if !accumulate_command_bounds(commands, &mut bounds) {
+        return BlendRect::FullScreen;
+    }
+    if !bounds.0.is_finite() || !bounds.2.is_finite() {
+        return BlendRect::Empty;
+    }
+
+    let min_x = bounds.0.floor().clamp(0.0, vp_w as f32) as u32;
+    let min_y = bounds.1.floor().clamp(0.0, vp_h as f32) as u32;
+    let max_x = bounds.2.ceil().clamp(0.0, vp_w as f32) as u32;
+    let max_y = bounds.3.ceil().clamp(0.0, vp_h as f32) as u32;
+
+    if max_x <= min_x || max_y <= min_y {
+        return BlendRect::Empty;
+    }
+
+    // Align width/height up to 32px buckets for high TexturePool hit rate across animation frames.
+    let raw_w = max_x - min_x;
+    let raw_h = max_y - min_y;
+    let w = ((raw_w + 31) & !31).max(32).min(vp_w);
+    let h = ((raw_h + 31) & !31).max(32).min(vp_h);
+
+    // If the cropped region covers >= 75% of the screen, reuse the full-screen pool bucket directly.
+    if (w as u64) * (h as u64) * 4 >= (vp_w as u64) * (vp_h as u64) * 3 {
+        return BlendRect::FullScreen;
+    }
+
+    let x = min_x.min(vp_w.saturating_sub(w));
+    let y = min_y.min(vp_h.saturating_sub(h));
+    BlendRect::Cropped { x, y, w, h }
+}
+
+fn offset_command_list(commands: &mut CommandList, dx_px: f64, dy_px: f64) {
+    let dx = Twips::from_pixels(dx_px);
+    let dy = Twips::from_pixels(dy_px);
+    for cmd in &mut commands.commands {
+        match cmd {
+            Command::RenderBitmap { transform, .. }
+            | Command::RenderShape { transform, .. }
+            | Command::RenderStage3D { transform, .. } => {
+                transform.matrix.tx += dx;
+                transform.matrix.ty += dy;
+            }
+            Command::DrawRect { matrix, .. }
+            | Command::DrawLine { matrix, .. }
+            | Command::DrawLineRect { matrix, .. } => {
+                matrix.tx += dx;
+                matrix.ty += dy;
+            }
+            Command::Blend(sub, _) => {
+                offset_command_list(sub, dx_px, dy_px);
+            }
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                offset_command_list(maskee_commands, dx_px, dy_px);
+                offset_command_list(mask_commands, dx_px, dy_px);
+            }
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => {}
+        }
     }
 }

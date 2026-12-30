@@ -50,7 +50,7 @@ use ruffle_render::utils::{JpegTagFormat, determine_jpeg_tag_format};
 use slotmap::{SlotMap, new_key_type};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use swf::read::{extract_swz, read_compression_type};
 use thiserror::Error;
@@ -511,6 +511,70 @@ impl Default for LoadManager<'_> {
     }
 }
 
+/// Background 2-worker SWF decompression pool so zlib/lzma decompression in `SwfMovieData::from_data`
+/// runs off the Flash main thread (outside `player.lock()`) during heavy battle asset bursts.
+#[cfg(not(target_family = "wasm"))]
+async fn decode_swf_in_background(
+    body: Vec<u8>,
+    url: String,
+    loader_url: Option<String>,
+) -> (Vec<u8>, Option<Result<SwfMovieData, swf::error::Error>>) {
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static DECODE_TX: OnceLock<async_channel::Sender<Job>> = OnceLock::new();
+
+    let tx = DECODE_TX.get_or_init(|| {
+        let (tx, rx) = async_channel::unbounded::<Job>();
+        for i in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("ruffle-swf-decode-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        job();
+                    }
+                });
+        }
+        tx
+    });
+
+    let (res_tx, res_rx) = async_channel::bounded(1);
+    let job: Job = Box::new(move || {
+        let effective = match ContentType::sniff(&body) {
+            ContentType::Swf => Some(body.as_slice()),
+            ContentType::Unknown => None,
+            _ => None,
+        };
+        let decoded = if let Some(slice) = effective {
+            Some(SwfMovieData::from_data(slice, url, loader_url, None))
+        } else if ContentType::sniff(&body) == ContentType::Unknown
+            && let Ok(swz) = extract_swz(&body)
+            && ContentType::sniff(&swz) == ContentType::Swf
+        {
+            Some(SwfMovieData::from_data(&swz, url, loader_url, None))
+        } else {
+            None
+        };
+        let _ = res_tx.send_blocking((body, decoded));
+    });
+
+    if tx.send(job).await.is_ok()
+        && let Ok(out) = res_rx.recv().await
+    {
+        return out;
+    }
+
+    (Vec::new(), None)
+}
+
+#[cfg(target_family = "wasm")]
+async fn decode_swf_in_background(
+    body: Vec<u8>,
+    _url: String,
+    _loader_url: Option<String>,
+) -> (Vec<u8>, Option<Result<SwfMovieData, swf::error::Error>>) {
+    (body, None)
+}
+
 async fn wait_for_full_response(
     response: OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse>,
 ) -> Result<(Vec<u8>, String, u16, bool), ErrorResponse> {
@@ -563,6 +627,11 @@ pub enum MovieLoaderVMData<'gc> {
         /// `Loader.loadBytes`.
         #[collect(require_static)]
         load_bytes_info: Option<LoadBytesInfo>,
+
+        /// Generation captured when `Loader.load` / `loadBytes` started so superseded
+        /// in-flight loads are cleanly cancelled without dispatching stale events.
+        #[collect(require_static)]
+        load_generation: u64,
     },
 }
 
@@ -573,6 +642,17 @@ impl MovieLoaderVMData<'_> {
                 load_bytes_info, ..
             } => *load_bytes_info,
             _ => None,
+        }
+    }
+
+    fn is_cancelled_avm2(&self) -> bool {
+        match self {
+            MovieLoaderVMData::Avm2 {
+                loader_info,
+                load_generation,
+                ..
+            } => loader_info.load_generation() != *load_generation,
+            _ => false,
         }
     }
 }
@@ -642,6 +722,10 @@ impl<'gc> MovieLoader<'gc> {
                 vm_data,
                 ..
             }) => {
+                if vm_data.is_cancelled_avm2() {
+                    context.load_manager.remove_loader(handle);
+                    return Ok(true);
+                }
                 let from_bytes = vm_data.load_bytes_info().is_some();
 
                 if movie.is_none() {
@@ -759,17 +843,51 @@ impl<'gc> MovieLoader<'gc> {
             })?;
 
             let response = wait_for_full_response(fetch).await;
-            let player = player.lock().unwrap();
             match response {
                 Ok((body, url, status, redirected)) if replacing_root_movie => {
+                    let player = player.lock().unwrap();
                     Self::on_success_root_movie(
                         player, handle, loader_url, body, url, status, redirected,
                     )?;
                 }
                 Ok((body, url, status, redirected)) => {
-                    Self::on_success(player, handle, loader_url, body, url, status, redirected)?;
+                    // Offload expensive SWF zlib/lzma decompression to background decode workers
+                    // BEFORE acquiring `player.lock()` so the main thread never stalls on battle loads.
+                    let (body, predecoded) =
+                        decode_swf_in_background(body, url.clone(), loader_url.clone()).await;
+                    let player = player.lock().unwrap();
+                    match predecoded {
+                        Some(Err(err)) => {
+                            Self::on_error(
+                                player,
+                                handle,
+                                ErrorResponse {
+                                    url,
+                                    error: Error::InvalidSwf(err),
+                                },
+                            )?;
+                        }
+                        Some(Ok(movie)) => {
+                            Self::on_success(
+                                player,
+                                handle,
+                                loader_url,
+                                body,
+                                url,
+                                status,
+                                redirected,
+                                Some(movie),
+                            )?;
+                        }
+                        None => {
+                            Self::on_success(
+                                player, handle, loader_url, body, url, status, redirected, None,
+                            )?;
+                        }
+                    }
                 }
                 Err(response) => {
+                    let player = player.lock().unwrap();
                     Self::on_error(player, handle, response)?;
                 }
             }
@@ -837,6 +955,7 @@ impl<'gc> MovieLoader<'gc> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn on_success(
         mut player: MutexGuard<'_, Player>,
         handle: LoaderHandle,
@@ -845,6 +964,7 @@ impl<'gc> MovieLoader<'gc> {
         url: String,
         status: u16,
         redirected: bool,
+        predecoded_swf: Option<SwfMovieData>,
     ) -> Result<(), Error> {
         player.mutate_with_update_context(|uc| {
             MovieLoader::movie_loader_data(
@@ -855,6 +975,7 @@ impl<'gc> MovieLoader<'gc> {
                 status,
                 redirected,
                 loader_url,
+                predecoded_swf,
             )
         })?;
         Ok(())
@@ -871,6 +992,13 @@ impl<'gc> MovieLoader<'gc> {
             response.error
         );
         player.update(|uc| -> Result<(), Error> {
+            if let Some(loader) = uc.load_manager.get_loader(handle)
+                && loader.vm_data.is_cancelled_avm2()
+            {
+                uc.load_manager.remove_loader(handle);
+                return Ok(());
+            }
+
             // FIXME - match Flash's error message
 
             let (status_code, redirected) =
@@ -926,6 +1054,7 @@ impl<'gc> MovieLoader<'gc> {
             0,
             false,
             Some(loader_url),
+            None,
         )
     }
 }
@@ -1226,6 +1355,7 @@ pub fn load_data_into_url_loader<'gc>(
     uc: &UpdateContext<'gc>,
     target: Avm2ScriptObject<'gc>,
     request: Request,
+    expected_gen: u32,
 ) -> OwnedFuture<(), Error> {
     let player = uc.player_handle();
     let target = Avm2ScriptObjectHandle::stash(uc, target);
@@ -1238,9 +1368,21 @@ pub fn load_data_into_url_loader<'gc>(
         let response = wait_for_full_response(fetch).await;
 
         player.lock().unwrap().update(|uc| {
+            use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
+
             let target = Avm2Object::from(target.fetch(uc));
 
             let mut activation = Avm2Activation::from_nothing(uc);
+
+            // Drop stale response cleanly if `URLLoader.close()` or another `URLLoader.load()`
+            // superseded this request while it was in flight.
+            if let Ok(cur_gen) = target
+                .get_slot(url_loader_slots::_LOAD_GEN)
+                .coerce_to_u32(&mut activation)
+                && cur_gen != expected_gen
+            {
+                return Ok(());
+            }
 
             fn set_data<'a, 'gc: 'a>(
                 body: Vec<u8>,
@@ -1501,8 +1643,25 @@ pub fn load_sound_avm2<'gc>(
             }
 
             match response {
-                Ok((body, _, _, _)) => {
-                    let handle = uc.audio.register_mp3(&body)?;
+                Ok((body, url, _, _)) => {
+                    let handle = match uc.audio.register_mp3(&body) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            tracing::error!(
+                                "Error decoding AVM2 MP3 sound {:?}: {:?}",
+                                url,
+                                err
+                            );
+                            let mut activation = Avm2Activation::from_nothing(uc);
+                            let io_error_evt = Avm2EventObject::io_error_event(
+                                &mut activation,
+                                "Error #2032: Stream Error",
+                                2032,
+                            );
+                            Avm2::dispatch_event(uc, io_error_evt, sound_object);
+                            return Ok(());
+                        }
+                    };
                     sound.set_sound(uc, handle);
 
                     let total_len = body.len();
@@ -1656,6 +1815,7 @@ impl<'gc> MovieLoader<'gc> {
     }
 
     /// Load data into a movie loader.
+    #[expect(clippy::too_many_arguments)]
     fn movie_loader_data(
         handle: LoaderHandle,
         uc: &mut UpdateContext<'gc>,
@@ -1664,14 +1824,21 @@ impl<'gc> MovieLoader<'gc> {
         status: u16,
         redirected: bool,
         loader_url: Option<String>,
+        predecoded_swf: Option<SwfMovieData>,
     ) -> Result<(), Error> {
-        let sniffed_type = ContentType::sniff(data);
+        let sniffed_type = if predecoded_swf.is_some() {
+            ContentType::Swf
+        } else {
+            ContentType::sniff(data)
+        };
         let length = data.len();
 
         if sniffed_type == ContentType::Unknown
             && let Ok(data) = extract_swz(data)
         {
-            return Self::movie_loader_data(handle, uc, &data, url, status, redirected, loader_url);
+            return Self::movie_loader_data(
+                handle, uc, &data, url, status, redirected, loader_url, None,
+            );
         }
         let (clip, vm_data) = match uc.load_manager.get_loader(handle) {
             Some(Self {
@@ -1681,6 +1848,11 @@ impl<'gc> MovieLoader<'gc> {
             }) => (*target_clip, *vm_data),
             None => return Err(Error::Cancelled),
         };
+
+        if vm_data.is_cancelled_avm2() {
+            uc.load_manager.remove_loader(handle);
+            return Ok(());
+        }
 
         let load_bytes_info = vm_data.load_bytes_info();
 
@@ -1715,12 +1887,28 @@ impl<'gc> MovieLoader<'gc> {
 
         let movie = match sniffed_type {
             ContentType::Swf => {
-                let mut movie = SwfMovieData::from_data(
-                    data,
-                    url.clone(),
-                    loader_url.clone(),
-                    load_bytes_info,
-                )?;
+                let mut movie = match predecoded_swf {
+                    Some(m) => m,
+                    None => match SwfMovieData::from_data(
+                        data,
+                        url.clone(),
+                        loader_url.clone(),
+                        load_bytes_info,
+                    ) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            tracing::error!("Invalid SWF data for {:?}: {:?}", url, err);
+                            return MovieLoader::movie_loader_error(
+                                handle,
+                                uc,
+                                "Error #2124: Loaded file is an unknown type.",
+                                status,
+                                redirected,
+                                url,
+                            );
+                        }
+                    },
+                };
 
                 if matches!(vm_data, MovieLoaderVMData::Avm1 { .. }) {
                     // If AVM1 loads a SWF, that SWF is always interpreted as
@@ -1882,7 +2070,20 @@ impl<'gc> MovieLoader<'gc> {
 
                 // This will construct AVM2-side objects even under AVM1, but it doesn't matter,
                 // since Bitmap and BitmapData never have AVM1-side objects.
-                let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None, None)?;
+                let bitmap = match ruffle_render::utils::decode_define_bits_jpeg(data, None, None) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        tracing::error!("Failed to decode image {:?}: {:?}", url, err);
+                        return MovieLoader::movie_loader_error(
+                            handle,
+                            activation.context,
+                            "Error #2124: Loaded file is an unknown type.",
+                            status,
+                            redirected,
+                            url,
+                        );
+                    }
+                };
 
                 let transparency = bitmap.format().supports_transparency();
                 let bitmapdata = BitmapData::new_with_pixels(

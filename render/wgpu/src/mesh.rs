@@ -19,6 +19,8 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    /// Tight local-space bounding box `(min_x, min_y, max_x, max_y)` computed from tessellated vertices.
+    pub bounds: Option<(f32, f32, f32, f32)>,
 }
 
 impl ShapeHandleImpl for Mesh {}

@@ -10,13 +10,41 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> 
 
 #[derive(Debug, Default)]
 pub struct TexturePool {
-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
-    globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+    pools: FnvHashMap<
+        TextureKey,
+        (
+            u64,
+            BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+        ),
+    >,
+    globals_cache: FnvHashMap<GlobalsKey, (u64, Arc<Globals>)>,
+    current_frame: u64,
 }
 
 impl TexturePool {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// Advance the frame counter and drop pooled textures & cached globals that have
+    /// remained unused for more than `max_idle_frames` frames. Prevents unbounded VRAM
+    /// growth across animated battle effects of varying sizes.
+    pub fn end_frame(&mut self, max_idle_frames: u64) {
+        self.current_frame = self.current_frame.wrapping_add(1);
+        let now = self.current_frame;
+        self.pools.retain(|_, (last_used, pool)| {
+            if now.saturating_sub(*last_used) <= max_idle_frames {
+                return true;
+            }
+            // Drop any idle GPU textures currently sitting in the pool; if no external
+            // PoolEntry still holds a handle, drop the bucket itself.
+            if let Ok(mut guard) = pool.available.lock() {
+                guard.clear();
+            }
+            Arc::strong_count(&pool.available) > 1
+        });
+        self.globals_cache
+            .retain(|_, (last_used, _)| now.saturating_sub(*last_used) <= max_idle_frames);
     }
 
     pub fn get_texture(
@@ -33,7 +61,8 @@ impl TexturePool {
             format,
             sample_count,
         };
-        let pool = self.pools.entry(key).or_insert_with(|| {
+        let now = self.current_frame;
+        let entry = self.pools.entry(key).or_insert_with(|| {
             let label = if cfg!(feature = "render_debug_labels") {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static ID_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -42,22 +71,26 @@ impl TexturePool {
             } else {
                 None
             };
-            BufferPool::new(Box::new(move |descriptors, _description| {
-                let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
-                    label: label.as_deref(),
-                    size,
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    view_formats: &[format],
-                    usage,
-                });
-                let view = texture.create_view(&Default::default());
-                (texture, view)
-            }))
+            (
+                now,
+                BufferPool::new(Box::new(move |descriptors, _description| {
+                    let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
+                        label: label.as_deref(),
+                        size,
+                        mip_level_count: 1,
+                        sample_count,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        view_formats: &[format],
+                        usage,
+                    });
+                    let view = texture.create_view(&Default::default());
+                    (texture, view)
+                })),
+            )
         });
-        pool.take(descriptors, AlwaysCompatible)
+        entry.0 = now;
+        entry.1.take(descriptors, AlwaysCompatible)
     }
 
     pub fn get_globals(
@@ -66,20 +99,26 @@ impl TexturePool {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Arc<Globals> {
-        self.globals_cache
+        let now = self.current_frame;
+        let entry = self
+            .globals_cache
             .entry(GlobalsKey {
                 viewport_width,
                 viewport_height,
             })
             .or_insert_with(|| {
-                Arc::new(Globals::new(
-                    &descriptors.device,
-                    &descriptors.bind_layouts.globals,
-                    viewport_width,
-                    viewport_height,
-                ))
-            })
-            .clone()
+                (
+                    now,
+                    Arc::new(Globals::new(
+                        &descriptors.device,
+                        &descriptors.bind_layouts.globals,
+                        viewport_width,
+                        viewport_height,
+                    )),
+                )
+            });
+        entry.0 = now;
+        entry.1.clone()
     }
 }
 

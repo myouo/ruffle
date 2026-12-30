@@ -19,8 +19,9 @@ use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
 use crate::config::NetworkingAccessMode;
-use crate::display_object::LoaderDisplay;
-use crate::display_object::MovieClip;
+use crate::display_object::{
+    DisplayObject, LoaderDisplay, MovieClip, TDisplayObject, TDisplayObjectContainer,
+};
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
@@ -139,6 +140,7 @@ pub fn load<'gc>(
                 .caller_domain()
                 .expect("Missing caller domain in Loader.load"),
             load_bytes_info: None,
+            load_generation: loader_info.load_generation(),
         },
     );
     activation.context.navigator.spawn_future(future);
@@ -309,6 +311,7 @@ pub fn load_bytes<'gc>(
             load_bytes_info: Some(LoadBytesInfo {
                 loader_sandbox_type,
             }),
+            load_generation: loader_info.load_generation(),
         },
     ) {
         return Err(Error::rust_error(
@@ -338,11 +341,52 @@ pub fn unload<'gc>(
     Ok(Value::Undefined)
 }
 
+fn stop_display_subtree<'gc>(
+    obj: DisplayObject<'gc>,
+    context: &mut crate::context::UpdateContext<'gc>,
+) {
+    if let Some(mc) = obj.as_movie_clip() {
+        mc.stop(context);
+    }
+    if let Some(container) = obj.as_container() {
+        let count = container.num_children();
+        for i in 0..count {
+            if let Some(child) = container.child_by_index(i) {
+                stop_display_subtree(child, context);
+            }
+        }
+    }
+}
+
 pub fn unload_and_stop<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
+    let this_obj = this.as_object().unwrap();
+    if let Some(container) = this_obj.as_display_object().and_then(|d| d.as_container())
+        && let Some(child) = container.child_by_index(0)
+    {
+        stop_display_subtree(child, activation.context);
+    }
     unload(activation, this, args)
+}
+
+pub fn close<'gc>(
+    _activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    _args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let this = this.as_object().unwrap();
+
+    let loader_info = this
+        .get_slot(loader_slots::_CONTENT_LOADER_INFO)
+        .as_object()
+        .unwrap();
+
+    let loader_info = loader_info.as_loader_info_object().unwrap();
+
+    loader_info.bump_load_generation();
+
+    Ok(Value::Undefined)
 }

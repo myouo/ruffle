@@ -312,7 +312,18 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             ));
         }
 
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
         for draw in lyon_mesh.draws {
+            for v in &draw.vertices {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
             let draw_id = draws.len();
             if let Some(draw) = PendingDraw::new(
                 self,
@@ -327,6 +338,12 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 draws.push(draw);
             }
         }
+
+        let bounds = if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        };
 
         let uniform_buffer = uniform_buffer.finish(
             &self.descriptors.device,
@@ -353,6 +370,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            bounds,
         }
     }
 
@@ -670,6 +688,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         self.offscreen_texture_pool = TexturePool::new();
+        self.texture_pool.end_frame(120);
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");

@@ -3138,17 +3138,30 @@ impl PlayerBuilder {
                 #[cfg(feature = "egui")]
                 debug_ui: Default::default(),
 
-                // GC data
-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
-                    Self::create_gc_root(
-                        gc_context,
-                        player_version,
-                        self.player_runtime,
-                        self.fullscreen,
-                        self.external_interface_provider,
-                        self.fs_command_provider,
-                    )
-                }))),
+                // GC data — wake earlier (25% heap growth vs 50% default) with smooth per-frame
+                // incremental collection so long multi-battle sessions don't accumulate GBs of debt.
+                gc_arena: {
+                    let arena = GcArena::new(|gc_context| {
+                        Self::create_gc_root(
+                            gc_context,
+                            player_version,
+                            self.player_runtime,
+                            self.fullscreen,
+                            self.external_interface_provider,
+                            self.fs_command_provider,
+                        )
+                    });
+                    arena.metrics().set_pacing(gc_arena::metrics::Pacing {
+                        sleep_factor: 0.25,
+                        min_sleep: 256,
+                        mark_factor: 0.15,
+                        trace_factor: 0.5,
+                        keep_factor: 0.08,
+                        drop_factor: 0.25,
+                        free_factor: 0.35,
+                    });
+                    Rc::new(RefCell::new(arena))
+                },
             })
         });
 

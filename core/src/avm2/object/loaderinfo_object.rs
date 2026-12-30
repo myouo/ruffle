@@ -97,6 +97,10 @@ pub struct LoaderInfoObjectData<'gc> {
     expose_content: Cell<bool>,
 
     errored: Cell<bool>,
+
+    /// Monotonic generation bumped on every `Loader.load` / `loadBytes` / `unload` so
+    /// superseded in-flight async loads never dispatch stale events or clobber new content.
+    load_generation: Cell<u64>,
 }
 
 impl<'gc> LoaderInfoObject<'gc> {
@@ -141,6 +145,7 @@ impl<'gc> LoaderInfoObject<'gc> {
                 content_type: Cell::new(ContentType::Unknown),
                 expose_content: Cell::new(false),
                 errored: Cell::new(false),
+                load_generation: Cell::new(0),
             },
         ));
 
@@ -176,6 +181,16 @@ impl<'gc> LoaderInfoObject<'gc> {
 
     pub fn errored(self) -> bool {
         self.0.errored.get()
+    }
+
+    pub fn load_generation(self) -> u64 {
+        self.0.load_generation.get()
+    }
+
+    pub fn bump_load_generation(self) -> u64 {
+        let next = self.0.load_generation.get().wrapping_add(1);
+        self.0.load_generation.set(next);
+        next
     }
 
     pub fn init_event_fired(self) -> bool {
@@ -284,6 +299,7 @@ impl<'gc> LoaderInfoObject<'gc> {
     }
 
     pub fn unload(self, context: &mut UpdateContext<'gc>) {
+        self.bump_load_generation();
         let mut loader = self
             .0
             .loader

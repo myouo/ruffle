@@ -4,6 +4,7 @@ use crate::avm2::activation::Activation;
 use crate::avm2::error::make_error_2146;
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::display::loader::request_from_url_request;
+use crate::avm2::object::TObject;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::{Error, Object};
@@ -33,12 +34,20 @@ fn spawn_fetch<'gc>(
     loader_object: Object<'gc>,
     url_request: Object<'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
+
     let request = request_from_url_request(activation, url_request)?;
+    let next_gen = loader_object
+        .get_slot(url_loader_slots::_LOAD_GEN)
+        .coerce_to_u32(activation)?
+        .wrapping_add(1);
+    loader_object.set_slot(url_loader_slots::_LOAD_GEN, next_gen.into(), activation)?;
 
     let future = crate::loader::load_data_into_url_loader(
         activation.context,
         loader_object.as_script_object().unwrap(),
         request,
+        next_gen,
     );
     activation.context.navigator.spawn_future(future);
     Ok(Value::Undefined)
