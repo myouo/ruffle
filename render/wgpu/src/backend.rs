@@ -705,13 +705,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        // Reuse offscreen filter/CAB textures across frames with idle eviction + per-bucket cap
-        // instead of destroying and recreating GPU textures every single frame. Use a ~12-15s
-        // idle window (300/360 frames at 24fps) to avoid 64 MiB Vulkan slab thrashing on looped
-        // animations while still reclaiming memory promptly after battles (and immediately on minimize).
-        self.offscreen_texture_pool.end_frame(300, 2);
-        self.texture_pool.end_frame(360, 2);
-        if self.texture_pool.current_frame().is_multiple_of(360) {
+        // Reuse offscreen filter/CAB textures across frames with strict LRU VRAM byte budgets
+        // (32 MiB offscreen / 96 MiB main) so animated filter size churn never blows VRAM,
+        // while steady-state hot textures stay warm for 10+ seconds with zero slab thrashing.
+        self.offscreen_texture_pool
+            .end_frame(60, 1, 32 * 1024 * 1024);
+        self.texture_pool.end_frame(300, 2, 96 * 1024 * 1024);
+        if self.texture_pool.current_frame().is_multiple_of(300) {
             self.offscreen_buffer_pool.clear_idle();
         }
         self.profiler

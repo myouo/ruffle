@@ -27,17 +27,27 @@ impl TexturePool {
     }
 
     /// Advance the frame counter and drop pooled textures & cached globals that have
-    /// remained unused for more than `max_idle_frames` frames, while also capping excess
-    /// idle textures per bucket to `max_idle_per_bucket` immediately after peak spikes.
-    pub fn end_frame(&mut self, max_idle_frames: u64, max_idle_per_bucket: usize) {
+    /// remained unused for more than `max_idle_frames` frames, cap excess idle textures
+    /// per bucket to `max_idle_per_bucket`, and enforce a strict LRU total idle VRAM
+    /// byte ceiling (`max_idle_bytes`) so animated filter/CAB size churn can never blow VRAM.
+    pub fn end_frame(
+        &mut self,
+        max_idle_frames: u64,
+        max_idle_per_bucket: usize,
+        max_idle_bytes: u64,
+    ) {
         self.current_frame = self.current_frame.wrapping_add(1);
         let now = self.current_frame;
-        self.pools.retain(|_, (last_used, pool)| {
+        let mut total_idle_bytes: u64 = 0;
+
+        self.pools.retain(|key, (last_used, pool)| {
             if now.saturating_sub(*last_used) <= max_idle_frames {
-                if let Ok(mut guard) = pool.available.lock()
-                    && guard.len() > max_idle_per_bucket
-                {
-                    guard.truncate(max_idle_per_bucket);
+                if let Ok(mut guard) = pool.available.lock() {
+                    if guard.len() > max_idle_per_bucket {
+                        guard.truncate(max_idle_per_bucket);
+                    }
+                    total_idle_bytes = total_idle_bytes
+                        .saturating_add(key.estimated_bytes().saturating_mul(guard.len() as u64));
                 }
                 return true;
             }
@@ -48,8 +58,56 @@ impl TexturePool {
             }
             Arc::strong_count(&pool.available) > 1
         });
+
+        // Hard LRU VRAM ceiling: evict oldest idle texture buckets first until within budget.
+        if total_idle_bytes > max_idle_bytes {
+            let mut candidates: Vec<(TextureKey, u64, u64)> = self
+                .pools
+                .iter()
+                .filter_map(|(key, (last_used, pool))| {
+                    let count = pool.available.lock().ok()?.len() as u64;
+                    if count == 0 {
+                        return None;
+                    }
+                    Some((*key, *last_used, key.estimated_bytes().saturating_mul(count)))
+                })
+                .collect();
+            candidates.sort_unstable_by_key(|&(_, last_used, _)| last_used);
+
+            for (key, _, bytes) in candidates {
+                if total_idle_bytes <= max_idle_bytes {
+                    break;
+                }
+                let remove_bucket = if let Some((_, pool)) = self.pools.get(&key) {
+                    if let Ok(mut guard) = pool.available.lock() {
+                        guard.clear();
+                    }
+                    Arc::strong_count(&pool.available) <= 1
+                } else {
+                    false
+                };
+                if remove_bucket {
+                    self.pools.remove(&key);
+                }
+                total_idle_bytes = total_idle_bytes.saturating_sub(bytes);
+            }
+        }
+
         self.globals_cache
             .retain(|_, (last_used, _)| now.saturating_sub(*last_used) <= max_idle_frames);
+        const MAX_GLOBALS_CACHE_ENTRIES: usize = 64;
+        if self.globals_cache.len() > MAX_GLOBALS_CACHE_ENTRIES {
+            let mut entries: Vec<(GlobalsKey, u64)> = self
+                .globals_cache
+                .iter()
+                .map(|(k, (last_used, _))| (*k, *last_used))
+                .collect();
+            entries.sort_unstable_by_key(|&(_, last_used)| last_used);
+            let to_drop = self.globals_cache.len() - MAX_GLOBALS_CACHE_ENTRIES;
+            for (k, _) in entries.into_iter().take(to_drop) {
+                self.globals_cache.remove(&k);
+            }
+        }
     }
 
     pub fn current_frame(&self) -> u64 {
@@ -149,6 +207,16 @@ struct TextureKey {
     usage: wgpu::TextureUsages,
     format: wgpu::TextureFormat,
     sample_count: u32,
+}
+
+impl TextureKey {
+    fn estimated_bytes(&self) -> u64 {
+        let bpp = self.format.block_copy_size(None).unwrap_or(4) as u64;
+        (self.size.width as u64)
+            .saturating_mul(self.size.height as u64)
+            .saturating_mul(bpp)
+            .saturating_mul(self.sample_count.max(1) as u64)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
