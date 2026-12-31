@@ -386,6 +386,7 @@ pub trait TDisplayObjectContainer<'gc>:
             ChildContainer::remove_child_from_render_list(this, child, context);
 
         if removed_from_render_list {
+            clear_bitmap_cache_subtree(child);
             if !this.raw_container().is_action_script_3() {
                 child.avm1_unload(context);
             } else if child.object2().is_some() {
@@ -555,6 +556,17 @@ pub trait TDisplayObjectContainer<'gc>:
             context.commands.deactivate_mask();
             clip_child.render(context);
             context.commands.pop_mask();
+        }
+    }
+}
+
+/// Immediately drop `BitmapCache` GPU textures for a removed display subtree instead of
+/// waiting for `gc_arena` (which is blind to external VRAM allocations) to collect the nodes.
+fn clear_bitmap_cache_subtree<'gc>(obj: DisplayObject<'gc>) {
+    obj.base().clear_bitmap_cache();
+    if let Some(container) = obj.as_container() {
+        for child in container.iter_render_list() {
+            clear_bitmap_cache_subtree(child);
         }
     }
 }

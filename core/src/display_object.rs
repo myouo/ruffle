@@ -842,6 +842,12 @@ impl<'gc> DisplayObjectBase<'gc> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
+    pub(crate) fn clear_bitmap_cache(&self) {
+        if let Some(cache) = &mut *self.bitmap_cache_mut() {
+            cache.clear();
+        }
+    }
+
     /// Invalidates a cached bitmap, if it exists.
     /// This may only be called once per frame - the first call will return true, regardless of
     /// if there was a cache.
@@ -981,6 +987,34 @@ pub fn render_base<'gc>(
     }
 
     let blend_mode = this.blend_mode();
+
+    // Fast-cull completely transparent subtrees (e.g. faded-out filtered effects with alpha == 0
+    // and zero additive RGB) before allocating BitmapCache GPU textures or running Blur/Glow passes.
+    if !context.commands.drawing_mask()
+        && this.opaque_background().is_none()
+        && matches!(
+            blend_mode,
+            ExtendedBlendMode::Normal
+                | ExtendedBlendMode::Layer
+                | ExtendedBlendMode::Add
+                | ExtendedBlendMode::Screen
+                | ExtendedBlendMode::Subtract
+        )
+    {
+        let ct = &context.transform_stack.transform().color_transform;
+        if ct.a_multiply == swf::Fixed8::ZERO
+            && ct.a_add <= 0
+            && ct.r_add == 0
+            && ct.g_add == 0
+            && ct.b_add == 0
+        {
+            if options.apply_transform {
+                context.transform_stack.pop();
+            }
+            return;
+        }
+    }
+
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
     } else {
