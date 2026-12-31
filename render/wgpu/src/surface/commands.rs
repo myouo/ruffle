@@ -39,6 +39,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
+    max_samples: u32,
     width: u32,
     height: u32,
     nearest_layer: LayerRef,
@@ -51,6 +52,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         draw_encoder,
         meshes,
         quality,
+        max_samples,
         width,
         height,
         nearest_layer,
@@ -62,6 +64,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
 struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     descriptors: &'encoder Descriptors,
     quality: StageQuality,
+    max_samples: u32,
     width: u32,
     height: u32,
     nearest_layer: LayerRef<'encoder>,
@@ -88,6 +91,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
+        max_samples: u32,
         width: u32,
         height: u32,
         nearest_layer: LayerRef<'encoder>,
@@ -103,6 +107,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         Self {
             descriptors,
             quality,
+            max_samples,
             width,
             height,
             nearest_layer,
@@ -245,9 +250,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             (self.width, self.height, 0.0f32, 0.0f32)
         };
 
-        let surface = Surface::new(
+        let surface = Surface::new_with_max_samples(
             self.descriptors,
             self.quality,
+            self.max_samples,
             surf_w,
             surf_h,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -598,9 +604,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 }
             };
 
-        let surface = Surface::new(
+        let surface = Surface::new_with_max_samples(
             self.descriptors,
             self.quality,
+            self.max_samples,
             surf_w,
             surf_h,
             wgpu::TextureFormat::Rgba8Unorm,

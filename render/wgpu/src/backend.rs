@@ -31,7 +31,6 @@ use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render::tessellator::ShapeTessellator;
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use swf::Color;
@@ -79,6 +78,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     viewport_scale_factor: f64,
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
+    cab_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
@@ -276,6 +276,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             viewport_scale_factor: 1.0,
             texture_pool: TexturePool::new(),
             offscreen_texture_pool: TexturePool::new(),
+            cab_texture_pool: TexturePool::new(),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
             active_frame,
@@ -448,6 +449,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn trim_idle_gpu_memory(&mut self) {
         self.texture_pool.clear_idle();
         self.offscreen_texture_pool.clear_idle();
+        self.cab_texture_pool.clear_idle();
         self.offscreen_buffer_pool.clear_idle();
     }
 }
@@ -588,11 +590,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
-        for mut entry in cache_entries {
+        let cab_max_samples = self.surface.sample_count();
+        let trim_mid_frame = cache_entries.len() > 16;
+        for (entry_idx, mut entry) in cache_entries.into_iter().enumerate() {
             let texture = as_texture(&entry.handle);
-            let surface = Surface::new(
+            let surface = Surface::new_with_max_samples(
                 &self.descriptors,
                 self.surface.quality(),
+                cab_max_samples,
                 texture.texture.width(),
                 texture.texture.height(),
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -610,6 +615,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
                         texture.texture.clone(),
+                        texture.view.clone(),
                         wgpu::Color {
                             r: f64::from(entry.clear.r) / 255.0,
                             g: f64::from(entry.clear.g) / 255.0,
@@ -639,6 +645,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 let mut target = surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
                         texture.texture.clone(),
+                        texture.view.clone(),
                         wgpu::Color {
                             r: f64::from(entry.clear.r) / 255.0,
                             g: f64::from(entry.clear.g) / 255.0,
@@ -661,18 +668,37 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                         &mut scope.scope(filter.name()),
                         &mut self.offscreen_texture_pool,
                         &mut self.active_frame.staging_belt,
-                        FilterSource::for_entire_texture(target.color_texture()),
+                        FilterSource::for_texture_and_view(
+                            target.color_texture(),
+                            target.color_view(),
+                        ),
                         filter,
                     );
                 }
-                run_copy_pipeline(
-                    &self.descriptors,
-                    texture.texture.format(),
-                    &texture.view,
-                    target.color_view(),
-                    target.color_texture().sample_count(),
-                    &mut scope.scope("Copy filtered to CAB"),
-                );
+                let filtered_tex = target.color_texture();
+                if filtered_tex.sample_count() == 1
+                    && filtered_tex.format() == texture.texture.format()
+                    && filtered_tex.size() == texture.texture.size()
+                {
+                    scope.copy_texture_to_texture(
+                        filtered_tex.as_image_copy(),
+                        texture.texture.as_image_copy(),
+                        texture.texture.size(),
+                    );
+                } else {
+                    run_copy_pipeline(
+                        &self.descriptors,
+                        texture.texture.format(),
+                        &texture.view,
+                        target.color_view(),
+                        filtered_tex.sample_count(),
+                        &mut scope.scope("Copy filtered to CAB"),
+                    );
+                }
+            }
+            if trim_mid_frame && (entry_idx + 1).is_multiple_of(16) {
+                self.offscreen_texture_pool
+                    .trim_idle_bytes(32 * 1024 * 1024);
             }
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped
@@ -710,6 +736,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         // while steady-state hot textures stay warm for 10+ seconds with zero slab thrashing.
         self.offscreen_texture_pool
             .end_frame(60, 1, 32 * 1024 * 1024);
+        self.cab_texture_pool.end_frame(60, 8, 12 * 1024 * 1024);
         self.texture_pool.end_frame(300, 2, 96 * 1024 * 1024);
         if self.texture_pool.current_frame().is_multiple_of(300) {
             self.offscreen_buffer_pool.clear_idle();
@@ -767,15 +794,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             extent,
         );
 
-        let handle = BitmapHandle(Arc::new(Texture {
-            view: texture.create_view(&Default::default()),
-            texture,
-            repeating_linear: Default::default(),
-            repeating_nearest: Default::default(),
-            clamped_linear: Default::default(),
-            clamped_nearest: Default::default(),
-            copy_count: Cell::new(0),
-        }));
+        let view = texture.create_view(&Default::default());
+        let handle = BitmapHandle(Arc::new(Texture::new(texture, view)));
 
         Ok(handle)
     }
@@ -941,6 +961,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             &mut self.active_frame.staging_belt,
             FilterSource {
                 texture: &source_texture.texture,
+                view: Some(&source_texture.view),
                 point: source_point,
                 size: source_size,
             },
@@ -1048,15 +1069,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_SRC,
                     });
-                BitmapHandle(Arc::new(Texture {
-                    view: texture.create_view(&Default::default()),
-                    texture,
-                    repeating_linear: Default::default(),
-                    repeating_nearest: Default::default(),
-                    clamped_linear: Default::default(),
-                    clamped_nearest: Default::default(),
-                    copy_count: Cell::new(0),
-                }))
+                let view = texture.create_view(&Default::default());
+                BitmapHandle(Arc::new(Texture::new(texture, view)))
             }
         };
 
@@ -1183,32 +1197,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             depth_or_array_layers: 1,
         };
 
-        let texture_label = create_debug_label!("Bitmap");
-        let texture = self
-            .descriptors
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: texture_label.as_deref(),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC,
-            });
-        Ok(BitmapHandle(Arc::new(Texture {
-            view: texture.create_view(&Default::default()),
-            texture,
-            repeating_linear: Default::default(),
-            repeating_nearest: Default::default(),
-            clamped_linear: Default::default(),
-            clamped_nearest: Default::default(),
-            copy_count: Cell::new(0),
-        })))
+        let entry = self.cab_texture_pool.get_texture(
+            &self.descriptors,
+            extent,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        );
+        Ok(BitmapHandle(Arc::new(Texture::from_pool(entry))))
     }
 
     fn resolve_sync_handle(
@@ -1279,9 +1278,11 @@ async fn request_device(
             label: None,
             required_features: features,
             required_limits: limits,
-            // Use smaller Vulkan/DX12 sub-allocation slabs (8MB/4MB vs 128MB/64MB) to cut
-            // resident VRAM & host RAM footprint dramatically for 2D Flash workloads.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            // Use smaller Vulkan/DX12 sub-allocation slabs (8-16 MiB device / 4-8 MiB host vs
+            // MemoryUsage's 64 MiB / 32 MiB) to cut slab fragmentation & resident VRAM by up to 4x.
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (8 * 1024 * 1024)..(16 * 1024 * 1024),
+            },
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
@@ -1302,7 +1303,7 @@ pub enum RenderTargetMode {
     // contents of our `BitmapData` texture
     FreshWithTexture(wgpu::Texture),
     // Use the provided texture as our frame buffer, and clear it with the given color.
-    ExistingWithColor(wgpu::Texture, wgpu::Color),
+    ExistingWithColor(wgpu::Texture, wgpu::TextureView, wgpu::Color),
 }
 
 impl RenderTargetMode {
@@ -1310,7 +1311,7 @@ impl RenderTargetMode {
         match self {
             RenderTargetMode::FreshWithColor(color) => Some(*color),
             RenderTargetMode::FreshWithTexture(_) => None,
-            RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
+            RenderTargetMode::ExistingWithColor(_, _, color) => Some(*color),
         }
     }
 }
@@ -1368,6 +1369,7 @@ impl ActiveFrame {
                 .create_command_encoder(&Default::default()),
         );
         let index = descriptors.queue.submit(Some(draw_encoder.finish()));
+        let _ = descriptors.device.poll(wgpu::PollType::Poll);
         self.staging_belt.recall();
         index
     }

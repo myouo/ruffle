@@ -27,16 +27,50 @@ use wgpu::vertex_attr_array;
 #[derive(Debug)]
 pub struct FilterSource<'a> {
     pub texture: &'a wgpu::Texture,
+    pub view: Option<&'a wgpu::TextureView>,
     pub point: (u32, u32),
     pub size: (u32, u32),
+}
+
+pub enum MaybeOwnedTextureView<'a> {
+    Borrowed(&'a wgpu::TextureView),
+    Owned(wgpu::TextureView),
+}
+
+impl<'a> std::ops::Deref for MaybeOwnedTextureView<'a> {
+    type Target = wgpu::TextureView;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(v) => v,
+            Self::Owned(v) => v,
+        }
+    }
 }
 
 impl<'a> FilterSource<'a> {
     pub fn for_entire_texture(texture: &'a wgpu::Texture) -> Self {
         Self {
             texture,
+            view: None,
             point: (0, 0),
             size: (texture.width(), texture.height()),
+        }
+    }
+
+    pub fn for_texture_and_view(texture: &'a wgpu::Texture, view: &'a wgpu::TextureView) -> Self {
+        Self {
+            texture,
+            view: Some(view),
+            point: (0, 0),
+            size: (texture.width(), texture.height()),
+        }
+    }
+
+    pub fn view(&self) -> MaybeOwnedTextureView<'a> {
+        match self.view {
+            Some(v) => MaybeOwnedTextureView::Borrowed(v),
+            None => MaybeOwnedTextureView::Owned(self.texture.create_view(&Default::default())),
         }
     }
 

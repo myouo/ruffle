@@ -25,12 +25,9 @@ impl ResolveBuffer {
         }
     }
 
-    pub fn new_manual(texture: wgpu::Texture) -> Self {
+    pub fn new_manual(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
         Self {
-            texture: PoolOrArcTexture::Manual((
-                texture.clone(),
-                texture.create_view(&Default::default()),
-            )),
+            texture: PoolOrArcTexture::Manual((texture, view)),
         }
     }
 
@@ -101,12 +98,13 @@ impl FrameBuffer {
         }
     }
 
-    pub fn new_manual(texture: wgpu::Texture, size: wgpu::Extent3d) -> Self {
+    pub fn new_manual(
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        size: wgpu::Extent3d,
+    ) -> Self {
         Self {
-            texture: PoolOrArcTexture::Manual((
-                texture.clone(),
-                texture.create_view(&Default::default()),
-            )),
+            texture: PoolOrArcTexture::Manual((texture, view)),
             size,
         }
     }
@@ -194,7 +192,7 @@ pub struct CommandTarget {
     blend_buffer: OnceCell<BlendBuffer>,
     resolve_buffer: Option<ResolveBuffer>,
     depth: OnceCell<StencilBuffer>,
-    globals: Arc<Globals>,
+    globals: Option<Arc<Globals>>,
     size: wgpu::Extent3d,
     format: wgpu::TextureFormat,
     sample_count: u32,
@@ -212,7 +210,53 @@ impl CommandTarget {
         render_target_mode: RenderTargetMode,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Self {
-        let globals = pool.get_globals(descriptors, size.width, size.height);
+        Self::new_inner(
+            descriptors,
+            pool,
+            size,
+            format,
+            sample_count,
+            render_target_mode,
+            encoder,
+            true,
+        )
+    }
+
+    /// Construct a `CommandTarget` for filter passes without allocating/looking up a `Globals`
+    /// viewport uniform buffer (filter shaders render full-screen quads in NDC and never bind `Globals`).
+    pub fn new_for_filter(
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        render_target_mode: RenderTargetMode,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Self {
+        Self::new_inner(
+            descriptors,
+            pool,
+            size,
+            format,
+            sample_count,
+            render_target_mode,
+            encoder,
+            false,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn new_inner(
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        render_target_mode: RenderTargetMode,
+        encoder: &mut wgpu::CommandEncoder,
+        with_globals: bool,
+    ) -> Self {
+        let globals = with_globals.then(|| pool.get_globals(descriptors, size.width, size.height));
 
         let mut make_pooled_frame_buffer = || {
             FrameBuffer::new(
@@ -233,15 +277,15 @@ impl CommandTarget {
         };
 
         let (frame_buffer, resolve_buffer) =
-            if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
+            if let RenderTargetMode::ExistingWithColor(texture, view, _) = &render_target_mode {
                 if sample_count > 1 {
                     (
                         make_pooled_frame_buffer(),
-                        Some(ResolveBuffer::new_manual(texture.clone())),
+                        Some(ResolveBuffer::new_manual(texture.clone(), view.clone())),
                     )
                 } else {
                     (
-                        FrameBuffer::new_manual(texture.clone(), texture.size()),
+                        FrameBuffer::new_manual(texture.clone(), view.clone(), texture.size()),
                         None,
                     )
                 }
@@ -342,7 +386,9 @@ impl CommandTarget {
     }
 
     pub fn globals(&self) -> &Globals {
-        &self.globals
+        self.globals
+            .as_deref()
+            .expect("CommandTarget::globals() called on a filter target")
     }
 
     pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {

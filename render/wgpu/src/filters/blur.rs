@@ -155,6 +155,28 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
+        self.apply_ex(
+            descriptors,
+            texture_pool,
+            draw_encoder,
+            staging_belt,
+            source,
+            filter,
+            true,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn apply_ex(
+        &self,
+        descriptors: &Descriptors,
+        texture_pool: &mut TexturePool,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        staging_belt: &mut StagingBelt,
+        source: &FilterSource,
+        filter: &BlurFilterArgs,
+        upsample_result: bool,
+    ) -> Option<CommandTarget> {
         let orig_bx = filter.blur_x.to_f32().min(255.0);
         let orig_by = filter.blur_y.to_f32().min(255.0);
         if filter.num_passes() == 0 || (orig_bx <= 1.0 && orig_by <= 1.0) {
@@ -202,7 +224,7 @@ impl BlurFilter {
         let eff_bx = orig_bx * (work_w as f32 / source.size.0.max(1) as f32);
         let eff_by = orig_by * (work_h as f32 / source.size.1.max(1) as f32);
 
-        let mut flip = CommandTarget::new(
+        let mut flip = CommandTarget::new_for_filter(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -215,7 +237,7 @@ impl BlurFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
-        let mut flop = CommandTarget::new(
+        let mut flop = CommandTarget::new_for_filter(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -229,7 +251,7 @@ impl BlurFilter {
             draw_encoder,
         );
 
-        let source_view = source.texture.create_view(&Default::default());
+        let source_view = source.view();
         let mut first = if use_downsample {
             if ds_x == 4 || ds_y == 4 {
                 // Two-stage 2x -> 2x bilinear downsample avoids undersampling shimmer.
@@ -243,7 +265,7 @@ impl BlurFilter {
                 } else {
                     source.size.1
                 };
-                let mid = CommandTarget::new(
+                let mid = CommandTarget::new_for_filter(
                     descriptors,
                     texture_pool,
                     wgpu::Extent3d {
@@ -307,7 +329,7 @@ impl BlurFilter {
                 let (previous_view, previous_vertices, previous_width, previous_height) = if first {
                     first = false;
                     (
-                        &source_view,
+                        &*source_view,
                         self.vertex_buffer.slice(..),
                         source.texture.width() as f32,
                         source.texture.height() as f32,
@@ -383,8 +405,8 @@ impl BlurFilter {
         if !ran_any_pass {
             // Nothing happened, don't return an empty unused texture
             None
-        } else if use_downsample {
-            let upsampled = CommandTarget::new(
+        } else if use_downsample && upsample_result {
+            let upsampled = CommandTarget::new_for_filter(
                 descriptors,
                 texture_pool,
                 wgpu::Extent3d {

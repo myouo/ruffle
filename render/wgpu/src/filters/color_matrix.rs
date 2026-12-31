@@ -140,7 +140,7 @@ impl ColorMatrixFilter {
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
 
-        let target = CommandTarget::new(
+        let target = CommandTarget::new_for_filter(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -153,7 +153,7 @@ impl ColorMatrixFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
-        let source_view = source.texture.create_view(&Default::default());
+        let source_view = source.view();
         staging_belt
             .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&filter.matrix));

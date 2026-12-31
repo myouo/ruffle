@@ -45,6 +45,24 @@ impl Surface {
         height: u32,
         frame_buffer_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_max_samples(
+            descriptors,
+            quality,
+            u32::MAX,
+            width,
+            height,
+            frame_buffer_format,
+        )
+    }
+
+    pub fn new_with_max_samples(
+        descriptors: &Descriptors,
+        quality: StageQuality,
+        max_samples: u32,
+        width: u32,
+        height: u32,
+        frame_buffer_format: wgpu::TextureFormat,
+    ) -> Self {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -60,7 +78,8 @@ impl Surface {
             quality.sample_count().min(2)
         } else {
             quality.sample_count()
-        };
+        }
+        .min(max_samples.max(1));
 
         let sample_count = supported_sample_count(
             &descriptors.adapter,
@@ -147,6 +166,7 @@ impl Surface {
             draw_encoder,
             meshes,
             self.quality,
+            self.sample_count,
             target.width(),
             target.height(),
             match nearest_layer {

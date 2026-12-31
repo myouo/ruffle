@@ -42,7 +42,7 @@ impl GlowFilter {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         multisampled: false,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -50,7 +50,7 @@ impl GlowFilter {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -68,7 +68,7 @@ impl GlowFilter {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         multisampled: false,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -165,23 +165,24 @@ impl GlowFilter {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
-        let blurred = blur_filter.apply(
+        let blurred = blur_filter.apply_ex(
             descriptors,
             texture_pool,
             draw_encoder,
             staging_belt,
             source,
             &filter.inner_blur_filter(),
+            false,
         );
-        let source_view = source.texture.create_view(&Default::default());
-        let blurred_view = if let Some(blurred) = &blurred {
+        let source_view = source.view();
+        let blurred_view: &wgpu::TextureView = if let Some(blurred) = &blurred {
             blurred.ensure_cleared(draw_encoder);
             blurred.color_view()
         } else {
             &source_view
         };
 
-        let target = CommandTarget::new(
+        let target = CommandTarget::new_for_filter(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -226,7 +227,7 @@ impl GlowFilter {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, false),
+                            descriptors.bitmap_samplers.get_sampler(false, true),
                         ),
                     },
                     wgpu::BindGroupEntry {

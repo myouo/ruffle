@@ -60,38 +60,7 @@ impl TexturePool {
         });
 
         // Hard LRU VRAM ceiling: evict oldest idle texture buckets first until within budget.
-        if total_idle_bytes > max_idle_bytes {
-            let mut candidates: Vec<(TextureKey, u64, u64)> = self
-                .pools
-                .iter()
-                .filter_map(|(key, (last_used, pool))| {
-                    let count = pool.available.lock().ok()?.len() as u64;
-                    if count == 0 {
-                        return None;
-                    }
-                    Some((*key, *last_used, key.estimated_bytes().saturating_mul(count)))
-                })
-                .collect();
-            candidates.sort_unstable_by_key(|&(_, last_used, _)| last_used);
-
-            for (key, _, bytes) in candidates {
-                if total_idle_bytes <= max_idle_bytes {
-                    break;
-                }
-                let remove_bucket = if let Some((_, pool)) = self.pools.get(&key) {
-                    if let Ok(mut guard) = pool.available.lock() {
-                        guard.clear();
-                    }
-                    Arc::strong_count(&pool.available) <= 1
-                } else {
-                    false
-                };
-                if remove_bucket {
-                    self.pools.remove(&key);
-                }
-                total_idle_bytes = total_idle_bytes.saturating_sub(bytes);
-            }
-        }
+        self.trim_idle_bytes_known(total_idle_bytes, max_idle_bytes);
 
         self.globals_cache
             .retain(|_, (last_used, _)| now.saturating_sub(*last_used) <= max_idle_frames);
@@ -107,6 +76,55 @@ impl TexturePool {
             for (k, _) in entries.into_iter().take(to_drop) {
                 self.globals_cache.remove(&k);
             }
+        }
+    }
+
+    /// Enforce an immediate LRU VRAM ceiling on idle pooled textures (e.g. mid-frame during
+    /// large `cacheAsBitmap` bursts so peak simultaneous VRAM stays bounded).
+    pub fn trim_idle_bytes(&mut self, max_idle_bytes: u64) {
+        let mut total_idle_bytes: u64 = 0;
+        for (key, (_, pool)) in &self.pools {
+            if let Ok(guard) = pool.available.lock() {
+                total_idle_bytes = total_idle_bytes
+                    .saturating_add(key.estimated_bytes().saturating_mul(guard.len() as u64));
+            }
+        }
+        self.trim_idle_bytes_known(total_idle_bytes, max_idle_bytes);
+    }
+
+    fn trim_idle_bytes_known(&mut self, mut total_idle_bytes: u64, max_idle_bytes: u64) {
+        if total_idle_bytes <= max_idle_bytes {
+            return;
+        }
+        let mut candidates: Vec<(TextureKey, u64, u64)> = self
+            .pools
+            .iter()
+            .filter_map(|(key, (last_used, pool))| {
+                let count = pool.available.lock().ok()?.len() as u64;
+                if count == 0 {
+                    return None;
+                }
+                Some((*key, *last_used, key.estimated_bytes().saturating_mul(count)))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, last_used, _)| last_used);
+
+        for (key, _, bytes) in candidates {
+            if total_idle_bytes <= max_idle_bytes {
+                break;
+            }
+            let remove_bucket = if let Some((_, pool)) = self.pools.get(&key) {
+                if let Ok(mut guard) = pool.available.lock() {
+                    guard.clear();
+                }
+                Arc::strong_count(&pool.available) <= 1
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.pools.remove(&key);
+            }
+            total_idle_bytes = total_idle_bytes.saturating_sub(bytes);
         }
     }
 

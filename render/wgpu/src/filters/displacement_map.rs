@@ -178,7 +178,7 @@ impl DisplacementMapFilter {
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
 
-        let target = CommandTarget::new(
+        let target = CommandTarget::new_for_filter(
             descriptors,
             texture_pool,
             wgpu::Extent3d {
@@ -191,10 +191,10 @@ impl DisplacementMapFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
-        let source_view = source.texture.create_view(&Default::default());
+        let source_view = source.view();
         let map_handle = filter.map_bitmap.clone()?;
         let map_texture = as_texture(&map_handle);
-        let map_view = map_texture.texture.create_view(&Default::default());
+        let map_view = &map_texture.view;
 
         let shader_component =
             |value| DisplacementMapFilterComponent::from_value(value).map_or(0, |c| c as u32);

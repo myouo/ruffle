@@ -3,7 +3,7 @@
 
 use crate::backend::ActiveFrame;
 use crate::bitmaps::BitmapSamplers;
-use crate::buffer_pool::{BufferPool, PoolEntry};
+use crate::buffer_pool::{AlwaysCompatible, BufferPool, PoolEntry};
 use crate::mesh::BitmapBinds;
 use crate::pipelines::Pipelines;
 use crate::target::{RenderTarget, SwapChainTarget};
@@ -259,6 +259,10 @@ impl QueueSyncHandle {
 pub struct Texture {
     pub(crate) texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Optional pool guard for `BitmapCache` (`create_empty_texture`) textures so dropping
+    /// a removed/resized sprite returns its GPU texture & view to `cab_texture_pool`
+    /// instead of churning `vkCreateImage`/`vkDestroyImage` every animation loop.
+    _pool_entry: Option<PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
     repeating_linear: OnceCell<BitmapBinds>,
     repeating_nearest: OnceCell<BitmapBinds>,
     clamped_linear: OnceCell<BitmapBinds>,
@@ -267,6 +271,36 @@ pub struct Texture {
 }
 
 impl Texture {
+    pub(crate) fn new(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
+        Self {
+            texture,
+            view,
+            _pool_entry: None,
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            copy_count: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn from_pool(
+        entry: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+    ) -> Self {
+        let texture = entry.0.clone();
+        let view = entry.1.clone();
+        Self {
+            texture,
+            view,
+            _pool_entry: Some(entry),
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            copy_count: Cell::new(0),
+        }
+    }
+
     pub fn bind_group(
         &self,
         repeating: bool,
