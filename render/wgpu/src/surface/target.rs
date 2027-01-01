@@ -491,6 +491,52 @@ impl CommandTarget {
         blend_buffer
     }
 
+    #[expect(clippy::too_many_arguments)]
+    pub fn copy_region_to_temp(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> PoolOrArcTexture {
+        self.ensure_cleared(encoder);
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let entry = pool.get_texture(
+            descriptors,
+            size,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            self.format,
+            1,
+        );
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self
+                    .resolve_buffer
+                    .as_ref()
+                    .map(|b| b.texture())
+                    .unwrap_or_else(|| self.frame_buffer.texture()),
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &entry.0,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            size,
+        );
+        PoolOrArcTexture::Pool(entry)
+    }
+
     pub fn color_view(&self) -> &wgpu::TextureView {
         self.resolve_buffer
             .as_ref()

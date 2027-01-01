@@ -150,6 +150,8 @@ impl Surface {
         texture_pool: &'encoder mut TexturePool,
         mut stats: Option<&mut FrameRenderStats>,
     ) -> CommandTarget {
+        let target_is_opaque = render_target_mode.color().is_some_and(|c| c.a >= 1.0)
+            && matches!(nearest_layer, LayerRef::None);
         let target = CommandTarget::new(
             descriptors,
             texture_pool,
@@ -176,6 +178,7 @@ impl Surface {
                 LayerRef::Current => LayerRef::Parent(&target),
                 layer => layer,
             },
+            target_is_opaque,
             texture_pool,
             stats.as_deref_mut(),
         );
@@ -240,6 +243,7 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Shader(shader),
                     needs_stencil,
+                    rect: _,
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
                     if let Some(s) = stats.as_deref_mut() {
@@ -280,6 +284,7 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil,
+                    rect,
                 } => {
                     let parent = match blend_mode {
                         ComplexBlend::Alpha | ComplexBlend::Erase => {
@@ -299,8 +304,23 @@ impl Surface {
                         s.complex_blends += 1;
                     }
 
-                    let parent_blend_buffer =
-                        parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let temp_parent = rect.map(|(x, y, w, h)| {
+                        parent.copy_region_to_temp(
+                            descriptors,
+                            texture_pool,
+                            draw_encoder,
+                            x,
+                            y,
+                            w,
+                            h,
+                        )
+                    });
+                    let parent_view = match temp_parent.as_ref() {
+                        Some(tp) => tp.view(),
+                        None => parent
+                            .update_blend_buffer(descriptors, texture_pool, draw_encoder)
+                            .view(),
+                    };
 
                     let blend_bind_group =
                         descriptors
@@ -320,9 +340,7 @@ impl Surface {
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: wgpu::BindingResource::TextureView(
-                                            parent_blend_buffer.view(),
-                                        ),
+                                        resource: wgpu::BindingResource::TextureView(parent_view),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -362,6 +380,9 @@ impl Surface {
                             ..Default::default()
                         });
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
+                    if let Some((x, y, w, h)) = rect {
+                        render_pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                    }
 
                     if needs_stencil {
                         mask_state.apply_stencil_reference(&mut render_pass);

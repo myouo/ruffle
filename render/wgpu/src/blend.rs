@@ -72,6 +72,7 @@ pub enum TrivialBlend {
     Add,
     Subtract,
     Screen,
+    Multiply,
 }
 
 impl TrivialBlend {
@@ -100,6 +101,16 @@ impl TrivialBlend {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::ReverseSubtract,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            // Bit-exact match for `multiply.wgsl` when `dst.a == 1.0` (opaque stage target):
+            // out.rgb = src.rgb * dst.rgb + dst.rgb * (1 - src.a), out.a = src.a + dst.a * (1 - src.a) = 1.0.
+            TrivialBlend::Multiply => wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
                 },
                 alpha: wgpu::BlendComponent::OVER,
             },

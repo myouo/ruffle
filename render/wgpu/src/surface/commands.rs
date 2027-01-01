@@ -1,6 +1,5 @@
 use crate::backend::{FrameRenderStats, RenderTargetMode};
-use crate::blend::BlendType;
-use crate::blend::TrivialBlend;
+use crate::blend::{BlendType, ComplexBlend, TrivialBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
@@ -43,6 +42,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     width: u32,
     height: u32,
     nearest_layer: LayerRef,
+    target_is_opaque: bool,
     texture_pool: &'encoder mut TexturePool,
     stats: Option<&'encoder mut FrameRenderStats>,
 ) -> Vec<Chunk> {
@@ -57,6 +57,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         width,
         height,
         nearest_layer,
+        target_is_opaque,
         texture_pool,
         stats,
     )
@@ -70,6 +71,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     width: u32,
     height: u32,
     nearest_layer: LayerRef<'encoder>,
+    target_is_opaque: bool,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
     chunk_buffers: &'encoder mut ChunkBuffers,
@@ -98,6 +100,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         width: u32,
         height: u32,
         nearest_layer: LayerRef<'encoder>,
+        target_is_opaque: bool,
         texture_pool: &'encoder mut TexturePool,
         stats: Option<&'encoder mut FrameRenderStats>,
     ) -> Self {
@@ -115,6 +118,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             width,
             height,
             nearest_layer,
+            target_is_opaque,
             meshes,
             staging_belt,
             chunk_buffers,
@@ -235,24 +239,49 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             blend_type
         };
 
-        // For Trivial blends (`Screen`, `Add`, `Subtract`, `Layer`, `Normal`), empty commands are
-        // a strict identity no-op (unlike `BlendMode::Alpha`, which clears parent alpha on empty).
-        // Allocate an offscreen surface sized to the tight screen-space bounding box of `commands`
-        // (rounded up to 32px buckets for high TexturePool reuse) instead of a full-screen texture!
-        let (surf_w, surf_h, offset_x, offset_y) = if matches!(blend_type, BlendType::Trivial(_)) {
-            if commands.is_empty() {
-                return;
-            }
+        // An Alpha or Erase blend with no enclosing Layer is a strict no-op.
+        if matches!(
+            blend_type,
+            BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
+        ) && matches!(self.nearest_layer, LayerRef::None)
+        {
+            return;
+        }
+
+        // On an opaque target (dst.a == 1.0), Flash Multiply matches hardware blending
+        // (src * dst + dst * (1 - src.a)) bit-for-bit, avoiding a full-screen copy + shader pass.
+        let blend_type = if self.target_is_opaque
+            && matches!(blend_type, BlendType::Complex(ComplexBlend::Multiply))
+        {
+            BlendType::Trivial(TrivialBlend::Multiply)
+        } else {
+            blend_type
+        };
+
+        // All Trivial blends and all built-in Complex blends (whose shaders discard where
+        // src.a == 0.0) are strict no-ops when empty or completely outside the viewport.
+        if matches!(blend_type, BlendType::Trivial(_) | BlendType::Complex(_))
+            && commands.is_empty()
+        {
+            return;
+        }
+
+        // Tight-crop offscreen blend surfaces to the screen-space bounding box of `commands`
+        // (rounded up to 32px buckets for high TexturePool reuse). Skip cropping only for
+        // Shader blends or Alpha/Erase targeting a parent layer whose bounds may differ.
+        let can_tight_crop = matches!(blend_type, BlendType::Trivial(_))
+            || matches!(blend_type, BlendType::Complex(c) if !matches!(c, ComplexBlend::Alpha | ComplexBlend::Erase) || matches!(self.nearest_layer, LayerRef::Current));
+        let (surf_w, surf_h, offset_x, offset_y, blend_rect) = if can_tight_crop {
             match compute_tight_blend_rect(&commands, self.width, self.height) {
                 BlendRect::Empty => return,
-                BlendRect::FullScreen => (self.width, self.height, 0.0f32, 0.0f32),
+                BlendRect::FullScreen => (self.width, self.height, 0.0f32, 0.0f32, None),
                 BlendRect::Cropped { x, y, w, h } => {
                     offset_command_list(&mut commands, -(x as f64), -(y as f64));
-                    (w, h, x as f32, y as f32)
+                    (w, h, x as f32, y as f32, Some((x, y, w, h)))
                 }
             }
         } else {
-            (self.width, self.height, 0.0f32, 0.0f32)
+            (self.width, self.height, 0.0f32, 0.0f32, None)
         };
         if matches!(blend_type, BlendType::Trivial(_))
             && let Some(s) = self.stats.as_deref_mut()
@@ -351,6 +380,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     texture: target.take_color_texture(),
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
+                    rect: blend_rect,
                 });
                 self.needs_stencil = self.mask_state.count > 0;
             }
