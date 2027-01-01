@@ -1,4 +1,4 @@
-use crate::backend::RenderTargetMode;
+use crate::backend::{FrameRenderStats, RenderTargetMode};
 use crate::blend::BlendType;
 use crate::blend::TrivialBlend;
 use crate::buffer_pool::TexturePool;
@@ -44,6 +44,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     height: u32,
     nearest_layer: LayerRef,
     texture_pool: &'encoder mut TexturePool,
+    stats: Option<&'encoder mut FrameRenderStats>,
 ) -> Vec<Chunk> {
     WgpuCommandHandler::new(
         descriptors,
@@ -57,6 +58,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         height,
         nearest_layer,
         texture_pool,
+        stats,
     )
     .chunk_blends(commands)
 }
@@ -73,6 +75,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     texture_pool: &'encoder mut TexturePool,
+    stats: Option<&'encoder mut FrameRenderStats>,
     emulate_lines: bool,
 
     result: Vec<Chunk>,
@@ -96,6 +99,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         height: u32,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
+        stats: Option<&'encoder mut FrameRenderStats>,
     ) -> Self {
         let chunk_buffer_builder = ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits);
 
@@ -116,6 +120,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             chunk_buffers,
             draw_encoder,
             texture_pool,
+            stats,
             emulate_lines,
 
             result: vec![],
@@ -249,6 +254,11 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         } else {
             (self.width, self.height, 0.0f32, 0.0f32)
         };
+        if matches!(blend_type, BlendType::Trivial(_))
+            && let Some(s) = self.stats.as_deref_mut()
+        {
+            s.trivial_blends += 1;
+        }
 
         let surface = Surface::new_with_max_samples(
             self.descriptors,
@@ -269,6 +279,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.draw_encoder,
             target_layer,
             self.texture_pool,
+            self.stats.as_deref_mut(),
         );
         target.ensure_cleared(self.draw_encoder);
 
@@ -603,6 +614,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     (w, h, x as f32, y as f32)
                 }
             };
+        if let Some(s) = self.stats.as_deref_mut() {
+            s.alpha_masks += 1;
+        }
 
         let surface = Surface::new_with_max_samples(
             self.descriptors,
@@ -623,6 +637,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.draw_encoder,
             LayerRef::None,
             self.texture_pool,
+            self.stats.as_deref_mut(),
         );
         maskee.ensure_cleared(self.draw_encoder);
         let matrix = Matrix {
@@ -645,6 +660,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.draw_encoder,
             LayerRef::None,
             self.texture_pool,
+            self.stats.as_deref_mut(),
         );
         mask.ensure_cleared(self.draw_encoder);
         let mask = mask.take_color_texture();

@@ -1,5 +1,5 @@
 use crate::globals::GlobalsUniform;
-use crate::surface::buffers::transforms_per_draw;
+use crate::surface::buffers::{transforms_per_draw, use_storage_transforms};
 use crate::{GradientUniforms, Transforms};
 
 #[derive(Debug)]
@@ -14,17 +14,25 @@ pub struct BindLayouts {
 
 impl BindLayouts {
     pub fn new(device: &wgpu::Device) -> Self {
+        let limits = device.limits();
+        let use_storage = use_storage_transforms(&limits);
         let uniform_buffer_layout_label = create_debug_label!("Uniform buffer bind group layout");
         let transforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                    ty: if use_storage {
+                        wgpu::BufferBindingType::Storage { read_only: true }
+                    } else {
+                        wgpu::BufferBindingType::Uniform
+                    },
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(
-                        transforms_per_draw(&device.limits()) * size_of::<Transforms>() as u64,
-                    ),
+                    min_binding_size: wgpu::BufferSize::new(if use_storage {
+                        size_of::<Transforms>() as u64
+                    } else {
+                        transforms_per_draw(&limits) * size_of::<Transforms>() as u64
+                    }),
                 },
                 count: None,
             }],

@@ -4,7 +4,7 @@ mod commands;
 pub mod mask;
 pub mod target;
 
-use crate::backend::RenderTargetMode;
+use crate::backend::{FrameRenderStats, RenderTargetMode};
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::TexturePool;
 use crate::filters::FilterSource;
@@ -110,6 +110,7 @@ impl Surface {
         commands: CommandList,
         layer: LayerRef<'encoder>,
         texture_pool: &'global mut TexturePool,
+        stats: Option<&mut FrameRenderStats>,
     ) {
         let target = self.draw_commands(
             render_target_mode,
@@ -121,6 +122,7 @@ impl Surface {
             draw_encoder,
             layer,
             texture_pool,
+            stats,
         );
 
         run_copy_pipeline(
@@ -146,6 +148,7 @@ impl Surface {
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
+        mut stats: Option<&mut FrameRenderStats>,
     ) -> CommandTarget {
         let target = CommandTarget::new(
             descriptors,
@@ -174,15 +177,25 @@ impl Surface {
                 layer => layer,
             },
             texture_pool,
+            stats.as_deref_mut(),
         );
 
-        for chunk in chunks {
+        let mut chunks_iter = chunks.into_iter().peekable();
+        while let Some(chunk) = chunks_iter.next() {
+            let is_last = chunks_iter.peek().is_none();
+            let next_is_blend = matches!(chunks_iter.peek(), Some(Chunk::Blend { .. }));
+            let should_resolve = is_last || next_is_blend;
+            let discard_msaa = is_last && should_resolve;
             match chunk {
                 Chunk::Draw {
                     chunk,
                     needs_stencil,
                     chunk_buffer_builder,
                 } => {
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.chunks += 1;
+                        s.draws += chunk.len() as u32;
+                    }
                     chunk_buffer_builder.copy_to(
                         staging_belt,
                         &descriptors.device,
@@ -199,7 +212,9 @@ impl Surface {
                             }
                         ),
                         wgpu::RenderPassDescriptor {
-                            color_attachments: &[target.color_attachments()],
+                            color_attachments: &[
+                                target.color_attachments_with_resolve(should_resolve, discard_msaa)
+                            ],
                             depth_stencil_attachment: if needs_stencil {
                                 target.stencil_attachment(descriptors, texture_pool)
                             } else {
@@ -227,6 +242,10 @@ impl Surface {
                     needs_stencil,
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.chunks += 1;
+                        s.complex_blends += 1;
+                    }
                     let parent_blend_buffer =
                         target.update_blend_buffer(descriptors, texture_pool, draw_encoder);
                     run_pixelbender_shader_impl(
@@ -251,7 +270,7 @@ impl Surface {
                         ],
                         parent_blend_buffer.texture(),
                         draw_encoder,
-                        target.color_attachments(),
+                        target.color_attachments_with_resolve(should_resolve, discard_msaa),
                         target.sample_count(),
                         &FilterSource::for_entire_texture(texture.texture()),
                     )
@@ -275,6 +294,10 @@ impl Surface {
                         }
                         _ => &target,
                     };
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.chunks += 1;
+                        s.complex_blends += 1;
+                    }
 
                     let parent_blend_buffer =
                         parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
@@ -328,7 +351,9 @@ impl Surface {
                                 }
                             )
                             .as_deref(),
-                            color_attachments: &[target.color_attachments()],
+                            color_attachments: &[
+                                target.color_attachments_with_resolve(should_resolve, discard_msaa)
+                            ],
                             depth_stencil_attachment: if needs_stencil {
                                 target.stencil_attachment(descriptors, texture_pool)
                             } else {

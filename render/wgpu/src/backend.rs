@@ -67,6 +67,19 @@ pub fn create_wgpu_instance(
     })
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameRenderStats {
+    pub cabs: u32,
+    pub filtered_cabs: u32,
+    pub cab_pixels: u64,
+    pub chunks: u32,
+    pub complex_blends: u32,
+    pub trivial_blends: u32,
+    pub alpha_masks: u32,
+    pub draws: u32,
+    pub flushes: u32,
+}
+
 pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) descriptors: Arc<Descriptors>,
     target: T,
@@ -84,6 +97,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
     filter_budget_level: u8,
+    last_frame_stats: FrameRenderStats,
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -283,7 +297,12 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             active_frame,
             profiler,
             filter_budget_level: 1,
+            last_frame_stats: FrameRenderStats::default(),
         })
+    }
+
+    pub fn last_frame_stats(&self) -> FrameRenderStats {
+        self.last_frame_stats
     }
 
     fn register_shape_internal(
@@ -611,6 +630,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return;
         };
 
+        let mut frame_stats = FrameRenderStats::default();
         let cab_max_samples = self.surface.sample_count();
         let trim_mid_frame = cache_entries.len() > 16;
         let filter_level = self.filter_budget_level;
@@ -626,14 +646,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         for (entry_idx, mut entry) in cache_entries.into_iter().enumerate() {
             let texture = as_texture(&entry.handle);
-            let surface = Surface::new_with_max_samples(
-                &self.descriptors,
-                self.surface.quality(),
-                cab_max_samples,
-                texture.texture.width(),
-                texture.texture.height(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
+            let area = u64::from(texture.texture.width()) * u64::from(texture.texture.height());
             // Strip unsupported filters (e.g. GradientGlowFilter) up front so entries with no
             // supported filters skip the redundant color-matrix blit + copy-back RenderPasses.
             entry.filters.retain(|f| {
@@ -644,7 +657,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 supported
             });
             if filter_level > 0 && !entry.filters.is_empty() {
-                let area = u64::from(texture.texture.width()) * u64::from(texture.texture.height());
                 let over_hard = cab_filter_pixels >= hard_filter_pixels
                     || cab_filtered_entries >= hard_filter_entries;
                 let over_soft = cab_filter_pixels >= soft_filter_pixels
@@ -690,6 +702,33 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     cab_filtered_entries = cab_filtered_entries.saturating_add(1);
                 }
             }
+            let has_blur_filter = entry.filters.iter().any(|f| {
+                matches!(
+                    f,
+                    Filter::BlurFilter(_)
+                        | Filter::GlowFilter(_)
+                        | Filter::DropShadowFilter(_)
+                        | Filter::BevelFilter(_)
+                )
+            });
+            let entry_max_samples = if has_blur_filter || filter_level >= 2 {
+                1
+            } else {
+                cab_max_samples
+            };
+            let surface = Surface::new_with_max_samples(
+                &self.descriptors,
+                self.surface.quality(),
+                entry_max_samples,
+                texture.texture.width(),
+                texture.texture.height(),
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            frame_stats.cabs += 1;
+            frame_stats.cab_pixels = frame_stats.cab_pixels.saturating_add(area);
+            if !entry.filters.is_empty() {
+                frame_stats.filtered_cabs += 1;
+            }
             if entry.filters.is_empty() {
                 surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
@@ -712,6 +751,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                         .scope("Draw to CAB", &mut self.active_frame.command_encoder),
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
+                    Some(&mut frame_stats),
                 );
             } else {
                 let mut scope = self
@@ -740,6 +780,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &mut scope.scope("Draw to CAB"),
                     LayerRef::None,
                     &mut self.offscreen_texture_pool,
+                    Some(&mut frame_stats),
                 );
                 for filter in entry.filters {
                     target = self.descriptors.filters.apply(
@@ -782,7 +823,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped
             // but its hundreds of children each have their own bitmap caches).
-            self.active_frame.maybe_flush(&self.descriptors);
+            if self.active_frame.maybe_flush(&self.descriptors) {
+                frame_stats.flushes += 1;
+            }
         }
 
         let clear_color = wgpu::Color {
@@ -812,6 +855,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     .scope("Frame commands", &mut self.active_frame.command_encoder),
                 LayerRef::None,
                 &mut self.texture_pool,
+                Some(&mut frame_stats),
             );
         } else {
             self.surface.draw_commands_and_copy_to(
@@ -827,8 +871,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 commands,
                 LayerRef::None,
                 &mut self.texture_pool,
+                Some(&mut frame_stats),
             );
         }
+        self.last_frame_stats = frame_stats;
         self.profiler
             .resolve_queries(&mut self.active_frame.command_encoder);
         self.active_frame.staging_belt.finish();
@@ -1007,6 +1053,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             commands,
             LayerRef::Current,
             &mut self.offscreen_texture_pool,
+            None,
         );
 
         self.active_frame.maybe_flush(&self.descriptors);
@@ -1360,10 +1407,23 @@ async fn request_device(
     let mut limits = wgpu::Limits::downlevel_webgl2_defaults();
     // Then we increase parts of it to the maximum supported by the adapter, to take advantage of
     // more powerful hardware or capabilities
-    limits = limits.using_resolution(adapter.limits());
-    limits = limits.using_alignment(adapter.limits());
-    limits.max_uniform_buffer_binding_size = adapter.limits().max_uniform_buffer_binding_size;
-    limits.max_inter_stage_shader_variables = adapter.limits().max_inter_stage_shader_variables;
+    let adapter_limits = adapter.limits();
+    limits = limits.using_resolution(adapter_limits.clone());
+    limits = limits.using_alignment(adapter_limits.clone());
+    limits.max_uniform_buffer_binding_size = adapter_limits.max_uniform_buffer_binding_size;
+    limits.max_inter_stage_shader_variables = adapter_limits.max_inter_stage_shader_variables;
+    if adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+        && adapter_limits.max_storage_buffers_per_shader_stage >= 1
+        && adapter_limits.max_storage_buffer_binding_size > 0
+    {
+        limits.max_storage_buffers_per_shader_stage = adapter_limits
+            .max_storage_buffers_per_shader_stage
+            .min(8);
+        limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+    }
     // This will be a default limit in a future wgpu version (down from 8).
     // It's required for some WebGL devices to be supported.
     limits.max_color_attachments = 4;
@@ -1434,7 +1494,7 @@ impl ActiveFrame {
             command_encoder: descriptors
                 .device
                 .create_command_encoder(&Default::default()),
-            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
+            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 262144),
             draws_since_flush: 0,
         }
     }
@@ -1480,7 +1540,7 @@ impl ActiveFrame {
         index
     }
 
-    pub fn maybe_flush(&mut self, descriptors: &Descriptors) {
+    pub fn maybe_flush(&mut self, descriptors: &Descriptors) -> bool {
         // [NA] This is kind of a hack.
         // If we do "too much" during one frame, the submission ends up being way too large and goes OutOfMemory.
         // What it is that we're OOMing on is likely buffers and temporary textures and such from render_offscreen
@@ -1489,6 +1549,9 @@ impl ActiveFrame {
 
         if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH {
             self.submit_direct(descriptors);
+            true
+        } else {
+            false
         }
     }
 }

@@ -392,19 +392,34 @@ impl CommandTarget {
     }
 
     pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+        self.color_attachments_with_resolve(true, false)
+    }
+
+    pub fn color_attachments_with_resolve(
+        &self,
+        resolve: bool,
+        discard_msaa: bool,
+    ) -> Option<wgpu::RenderPassColorAttachment<'_>> {
         let mut load = wgpu::LoadOp::Load;
         if self.color_needs_clear.set(false).is_ok()
             && let Some(clear_color) = self.render_target_mode.color()
         {
             load = wgpu::LoadOp::Clear(clear_color);
         }
+        let resolve_target = if resolve {
+            self.resolve_buffer.as_ref().map(|b| b.view())
+        } else {
+            None
+        };
+        let store = if discard_msaa && resolve_target.is_some() {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
         Some(wgpu::RenderPassColorAttachment {
             view: self.frame_buffer.view(),
-            resolve_target: self.resolve_buffer.as_ref().map(|b| b.view()),
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
+            resolve_target,
+            ops: wgpu::Operations { load, store },
             depth_slice: None,
         })
     }

@@ -7,7 +7,8 @@ use wgpu::util::StagingBelt;
 
 // [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
 // but for now this feels reasonable
-const MAX_TRANSFORMS_PER_CHUNK: u64 = 512;
+const MAX_UNIFORM_TRANSFORMS_PER_CHUNK: u64 = 682;
+const MAX_STORAGE_TRANSFORMS_PER_CHUNK: u64 = 4096;
 
 pub struct ChunkBuffers {
     pub transforms: wgpu::Buffer,
@@ -15,20 +16,39 @@ pub struct ChunkBuffers {
     pub bind_group: wgpu::BindGroup,
 }
 
+pub fn use_storage_transforms(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= 1
+        && limits.max_storage_buffer_binding_size
+            >= size_of::<Transforms>() as u64 * MAX_UNIFORM_TRANSFORMS_PER_CHUNK
+}
+
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
-    let maximum = limits
-        .max_uniform_buffer_binding_size
-        .min(limits.max_buffer_size)
-        / size_of::<Transforms>() as u64;
-    maximum.min(MAX_TRANSFORMS_PER_CHUNK)
+    if use_storage_transforms(limits) {
+        let maximum = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / size_of::<Transforms>() as u64;
+        maximum.min(MAX_STORAGE_TRANSFORMS_PER_CHUNK)
+    } else {
+        let maximum = limits
+            .max_uniform_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / size_of::<Transforms>() as u64;
+        maximum.min(MAX_UNIFORM_TRANSFORMS_PER_CHUNK)
+    }
 }
 
 impl ChunkBuffers {
     pub fn new(descriptors: &Descriptors) -> Self {
+        let usage = if use_storage_transforms(&descriptors.limits) {
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+        } else {
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+        };
         let transforms = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
             label: create_debug_label!("Chunk transform buffer").as_deref(),
             size: transforms_per_draw(&descriptors.limits) * size_of::<Transforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         });
         let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
