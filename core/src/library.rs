@@ -724,6 +724,43 @@ impl<'gc> Library<'gc> {
             font.sweep_caches();
         }
     }
+
+    /// Release lazily-cached GPU meshes and bitmap texture handles from inactive movies
+    /// (movies not currently referenced on the live display tree, excluding core persistent libs).
+    /// Freed handles will be lazily recreated if a previously-visited scene is drawn again.
+    pub fn trim_inactive_gpu_caches(&self, active_movies: &FnvHashSet<SwfMovie<'gc>>) -> (usize, usize) {
+        let mut shapes_freed = 0usize;
+        let mut bitmaps_freed = 0usize;
+
+        for (movie, lib) in &self.movie_libraries.0 {
+            if active_movies.contains(movie) {
+                continue;
+            }
+            let url = movie.url().to_ascii_lowercase();
+            if url.contains("/main.swf")
+                || url.contains("/libs/")
+                || url.contains("/plugins/")
+                || url.contains("/swf/bb.swf")
+            {
+                continue;
+            }
+            for character in lib.characters.values() {
+                match character {
+                    Character::Graphic(g) => {
+                        shapes_freed += g.clear_gpu_cache();
+                    }
+                    Character::Bitmap(b) => {
+                        if b.release_gpu_handle() {
+                            bitmaps_freed += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        (shapes_freed, bitmaps_freed)
+    }
 }
 
 #[derive(Collect, Default)]

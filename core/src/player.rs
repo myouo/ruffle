@@ -522,14 +522,17 @@ impl Player {
     /// This logic is far from perfect, as it doesn't take into account
     /// that things like rendering also take time. But for now it's good enough.
     fn max_frames_per_tick(&self) -> u32 {
-        const MAX_FRAMES_PER_TICK: u32 = 5;
+        const MAX_FRAMES_PER_TICK: u32 = 2;
 
         if self.recent_run_frame_timings.is_empty() {
-            5
+            MAX_FRAMES_PER_TICK
         } else {
             let frame_time = self.frame_time(1000.0);
             let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
                 / self.recent_run_frame_timings.len() as f64;
+            if average_run_frame_time >= 14.0 {
+                return 1;
+            }
             ((frame_time / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
         }
     }
@@ -2504,8 +2507,33 @@ impl Player {
     /// Hint the GC to pay down a burst of garbage right after a scene change.
     pub fn gc_scene_hint(&mut self) {
         let mut arena = self.gc_arena.borrow_mut();
-        arena.metrics().adjust_debt(16_384.0);
+        arena.metrics().adjust_debt(4_096.0);
         arena.collect_debt();
+    }
+
+    /// Walk the live display tree to find active movies and release cached GPU meshes/bitmaps
+    /// from inactive scene SWFs. Returns `(shapes_freed, bitmaps_freed)`.
+    pub fn trim_inactive_gpu_caches(&mut self) -> (usize, usize) {
+        self.mutate_with_update_context(|context| {
+            let mut active_movies: fnv::FnvHashSet<crate::tag_utils::SwfMovie<'_>> =
+                fnv::FnvHashSet::default();
+            active_movies.insert(*context.root_swf);
+
+            let mut stack: Vec<DisplayObject<'_>> = vec![context.stage.into()];
+            while let Some(obj) = stack.pop() {
+                active_movies.insert(obj.movie());
+                if let Some(container) = obj.as_container() {
+                    let count = container.num_children();
+                    for i in 0..count {
+                        if let Some(child) = container.child_by_index(i) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+
+            context.library.trim_inactive_gpu_caches(&active_movies)
+        })
     }
 
     /// Apply worker state changes and dispatch their `workerState` events.

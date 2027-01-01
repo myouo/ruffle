@@ -119,6 +119,11 @@ impl<'gc> Graphic<'gc> {
         unlock!(Gc::write(mc, self.0), GraphicData, class).set(Some(class));
     }
 
+    /// Release cached GPU tessellation meshes (`ShapeHandle`); will lazily re-tessellate if drawn again.
+    pub fn clear_gpu_cache(self) -> usize {
+        self.0.shared.get().scaled_handle.borrow_mut().clear()
+    }
+
     fn set_shared(self, mc: &Mutation<'gc>, shared: Gc<'gc, GraphicShared<'gc>>) {
         unlock!(Gc::write(mc, self.0), GraphicData, shared).set(shared);
     }
