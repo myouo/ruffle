@@ -726,9 +726,10 @@ impl<'gc> Library<'gc> {
     }
 
     /// Release lazily-cached GPU meshes and bitmap texture handles from inactive movies
-    /// (movies not currently referenced on the live display tree, excluding core persistent libs).
+    /// (movies not currently referenced on the live display tree, excluding core persistent libs),
+    /// and shrink transient font lookup caches to keep steady-state RSS low.
     /// Freed handles will be lazily recreated if a previously-visited scene is drawn again.
-    pub fn trim_inactive_gpu_caches(&self, active_movies: &FnvHashSet<SwfMovie<'gc>>) -> (usize, usize) {
+    pub fn trim_inactive_gpu_caches(&mut self, active_movies: &FnvHashSet<SwfMovie<'gc>>) -> (usize, usize) {
         let mut shapes_freed = 0usize;
         let mut bitmaps_freed = 0usize;
 
@@ -757,6 +758,15 @@ impl<'gc> Library<'gc> {
                     _ => {}
                 }
             }
+        }
+
+        if self.font_sort_cache.len() > 32 {
+            self.font_sort_cache.clear();
+            self.font_sort_cache.shrink_to_fit();
+        }
+        if self.default_font_cache.len() > 32 {
+            self.default_font_cache.clear();
+            self.default_font_cache.shrink_to_fit();
         }
 
         (shapes_freed, bitmaps_freed)

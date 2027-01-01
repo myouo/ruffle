@@ -67,10 +67,10 @@ use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
 use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
-use ruffle_render::commands::CommandList;
+use ruffle_render::commands::{Command, CommandList};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
-use ruffle_render::transform::TransformStack;
+use ruffle_render::transform::{Transform, TransformStack};
 use ruffle_video::backend::VideoBackend;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -355,6 +355,12 @@ pub struct Player {
 
     gc_arena: Rc<RefCell<GcArena>>,
     gc_deferred: bool,
+
+    // Optional in-engine TRS frame interpolation snapshot cache (zero overhead when disabled).
+    interp_enabled: bool,
+    prev_frame_bg: Color,
+    prev_frame_commands: Option<CommandList>,
+    curr_frame_commands: Option<CommandList>,
 
     frame_rate: f64,
     forced_frame_rate: bool,
@@ -2119,6 +2125,11 @@ impl Player {
         });
 
         if DRAW_FRAME {
+            if self.interp_enabled {
+                self.prev_frame_commands = self.curr_frame_commands.take();
+                self.curr_frame_commands = Some(commands.clone());
+                self.prev_frame_bg = background_color;
+            }
             self.renderer
                 .submit_frame(background_color, commands, cache_draws);
         } else if !cache_draws.is_empty() {
@@ -2428,12 +2439,14 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        // GC (defer small debt to host idle-slack windows when requested, while still capping
-        // accumulated debt so heavy allocations never stall memory).
+        // GC: use hard time-budgeted incremental slicing so burst allocations never stall a frame
+        // while keeping heap growth bounded.
         {
             let mut arena = self.gc_arena.borrow_mut();
-            if !self.gc_deferred || arena.metrics().allocation_debt() >= 8_192.0 {
-                arena.collect_debt();
+            let debt = arena.metrics().allocation_debt();
+            if (!self.gc_deferred && debt > 0.0) || debt >= 8_192.0 {
+                let budget_ms = if debt >= 200_000.0 { 6 } else { 2 };
+                Self::collect_debt_budgeted(&mut arena, Duration::from_millis(budget_ms));
             }
         }
 
@@ -2488,27 +2501,96 @@ impl Player {
         self.gc_deferred = deferred;
     }
 
-    /// Collect GC debt during host idle slack between frames.
-    /// Returns `true` if any collection work ran.
-    pub fn collect_gc_idle(&mut self, nudge_debt: f64) -> bool {
-        let mut arena = self.gc_arena.borrow_mut();
-        if arena.metrics().allocation_debt() > 0.0 {
+    /// Enable or disable in-engine CommandList TRS frame interpolation (`60/120/144 FPS`).
+    /// Disabling immediately frees the cached command lists.
+    pub fn set_frame_interpolation(&mut self, enabled: bool) {
+        self.interp_enabled = enabled;
+        if !enabled {
+            self.prev_frame_commands = None;
+            self.curr_frame_commands = None;
+        }
+    }
+
+    /// Render an interpolated intermediate frame between the last two logic frames (`0.0 < alpha < 1.0`).
+    /// Returns `true` if a new interpolated frame was submitted, or `false` when disabled, structurally
+    /// incompatible (scene cut / frame swap), or effectively static.
+    pub fn render_interpolated(&mut self, alpha: f32) -> bool {
+        if !self.interp_enabled {
+            return false;
+        }
+        let (Some(prev), Some(curr)) = (
+            self.prev_frame_commands.as_ref(),
+            self.curr_frame_commands.as_ref(),
+        ) else {
+            return false;
+        };
+        let t = alpha.clamp(0.0, 1.0);
+        let Some((interp_commands, any_moved)) = interpolate_command_lists(prev, curr, t) else {
+            return false;
+        };
+        if !any_moved {
+            return false;
+        }
+        self.renderer
+            .submit_frame(self.prev_frame_bg, interp_commands, Vec::new());
+        true
+    }
+
+    /// Pay down GC allocation debt in fine-grained chunks capped by a hard wall-clock budget.
+    fn collect_debt_budgeted(arena: &mut GcArena, max_budget: Duration) -> bool {
+        const SLICE_DEBT: f64 = 1_024.0;
+        let debt = arena.metrics().allocation_debt();
+        if debt <= 0.0 {
+            return false;
+        }
+
+        let start = Instant::now();
+        let mut held_back = (debt - SLICE_DEBT).max(0.0);
+        if held_back > 0.0 {
+            arena.metrics().adjust_debt(-held_back);
+        }
+
+        loop {
             arena.collect_debt();
-            return true;
+            if arena.collection_phase() == gc_arena::arena::CollectionPhase::Sleeping {
+                // Full cycle completed and metrics reset; do not re-inject stale artificial debt.
+                held_back = 0.0;
+                break;
+            }
+            if held_back <= 0.0 || start.elapsed() >= max_budget {
+                break;
+            }
+            let chunk = held_back.min(SLICE_DEBT);
+            arena.metrics().adjust_debt(chunk);
+            held_back -= chunk;
+        }
+
+        if held_back > 0.0 {
+            arena.metrics().adjust_debt(held_back);
+        }
+        true
+    }
+
+    /// Collect GC debt during host idle slack between frames within a hard `budget_ms` wall-clock cap.
+    /// Returns `true` if any collection work ran.
+    pub fn collect_gc_idle(&mut self, nudge_debt: f64, budget_ms: u64) -> bool {
+        let mut arena = self.gc_arena.borrow_mut();
+        let budget = Duration::from_millis(budget_ms.clamp(1, 8));
+        if arena.metrics().allocation_debt() > 0.0 {
+            return Self::collect_debt_budgeted(&mut arena, budget);
         }
         if nudge_debt > 0.0 && arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
             arena.metrics().adjust_debt(nudge_debt);
-            arena.collect_debt();
-            return true;
+            return Self::collect_debt_budgeted(&mut arena, budget);
         }
         false
     }
 
-    /// Hint the GC to pay down a burst of garbage right after a scene change.
+    /// Hint the GC to pay down a burst of garbage right after a scene change within a bounded slice.
     pub fn gc_scene_hint(&mut self) {
         let mut arena = self.gc_arena.borrow_mut();
-        arena.metrics().adjust_debt(4_096.0);
-        arena.collect_debt();
+        arena.metrics().adjust_debt(8_192.0);
+        Self::collect_debt_budgeted(&mut arena, Duration::from_millis(4));
     }
 
     /// Walk the live display tree to find active movies and release cached GPU meshes/bitmaps
@@ -3220,7 +3302,7 @@ impl PlayerBuilder {
                         )
                     });
                     arena.metrics().set_pacing(gc_arena::metrics::Pacing {
-                        sleep_factor: 0.35,
+                        sleep_factor: 0.20,
                         min_sleep: 256,
                         mark_factor: 0.12,
                         trace_factor: 0.45,
@@ -3231,6 +3313,10 @@ impl PlayerBuilder {
                     Rc::new(RefCell::new(arena))
                 },
                 gc_deferred: false,
+                interp_enabled: false,
+                prev_frame_bg: Color::WHITE,
+                prev_frame_commands: None,
+                curr_frame_commands: None,
             })
         });
 
@@ -3429,6 +3515,267 @@ pub enum TickMode {
     ConstantRate,
 }
 
+/// Linearly interpolate two matrices if motion is continuous; returns `(matrix, moved)`.
+/// Snaps straight to `curr` on teleports (>140px), large scale pops, or mirror flips.
+fn interpolate_matrix(prev: &Matrix, curr: &Matrix, t: f32) -> (Matrix, bool) {
+    let px0 = prev.tx.to_pixels() as f32;
+    let py0 = prev.ty.to_pixels() as f32;
+    let px1 = curr.tx.to_pixels() as f32;
+    let py1 = curr.ty.to_pixels() as f32;
+    let dx = px1 - px0;
+    let dy = py1 - py0;
+    let da = curr.a - prev.a;
+    let db = curr.b - prev.b;
+    let dc = curr.c - prev.c;
+    let dd = curr.d - prev.d;
+
+    if !dx.is_finite()
+        || !dy.is_finite()
+        || !da.is_finite()
+        || !db.is_finite()
+        || !dc.is_finite()
+        || !dd.is_finite()
+        || dx.abs() > 140.0
+        || dy.abs() > 140.0
+        || da.abs() > 1.5
+        || db.abs() > 1.5
+        || dc.abs() > 1.5
+        || dd.abs() > 1.5
+        || (prev.a * curr.a < 0.0)
+        || (prev.d * curr.d < 0.0)
+    {
+        return (*curr, false);
+    }
+
+    let moved = dx.abs() > 0.05
+        || dy.abs() > 0.05
+        || da.abs() > 0.002
+        || db.abs() > 0.002
+        || dc.abs() > 0.002
+        || dd.abs() > 0.002;
+    if !moved {
+        return (*curr, false);
+    }
+
+    (
+        Matrix {
+            a: prev.a + da * t,
+            b: prev.b + db * t,
+            c: prev.c + dc * t,
+            d: prev.d + dd * t,
+            tx: Twips::from_pixels(f64::from(px0 + dx * t)),
+            ty: Twips::from_pixels(f64::from(py0 + dy * t)),
+        },
+        true,
+    )
+}
+
+fn interpolate_color_transform(
+    prev: &swf::ColorTransform,
+    curr: &swf::ColorTransform,
+    t: f32,
+) -> (swf::ColorTransform, bool) {
+    if prev == curr {
+        return (*curr, false);
+    }
+    let lerp_f8 = |a: swf::Fixed8, b: swf::Fixed8| {
+        swf::Fixed8::from_f32(a.to_f32() + (b.to_f32() - a.to_f32()) * t)
+    };
+    let lerp_i16 = |a: i16, b: i16| (f32::from(a) + (f32::from(b - a)) * t).round() as i16;
+    (
+        swf::ColorTransform {
+            r_multiply: lerp_f8(prev.r_multiply, curr.r_multiply),
+            g_multiply: lerp_f8(prev.g_multiply, curr.g_multiply),
+            b_multiply: lerp_f8(prev.b_multiply, curr.b_multiply),
+            a_multiply: lerp_f8(prev.a_multiply, curr.a_multiply),
+            r_add: lerp_i16(prev.r_add, curr.r_add),
+            g_add: lerp_i16(prev.g_add, curr.g_add),
+            b_add: lerp_i16(prev.b_add, curr.b_add),
+            a_add: lerp_i16(prev.a_add, curr.a_add),
+        },
+        true,
+    )
+}
+
+fn interpolate_transform(prev: &Transform, curr: &Transform, t: f32) -> (Transform, bool) {
+    if prev.perspective_projection.is_some() || curr.perspective_projection.is_some() {
+        return (curr.clone(), false);
+    }
+    let (matrix, m_moved) = interpolate_matrix(&prev.matrix, &curr.matrix, t);
+    let (color_transform, c_moved) =
+        interpolate_color_transform(&prev.color_transform, &curr.color_transform, t);
+    let dz = curr.tz - prev.tz;
+    let z_moved = dz.is_finite() && dz.abs() > 0.05 && dz.abs() <= 140.0;
+    let tz = if z_moved {
+        prev.tz + dz * f64::from(t)
+    } else {
+        curr.tz
+    };
+    (
+        Transform {
+            matrix,
+            tz,
+            color_transform,
+            perspective_projection: None,
+        },
+        m_moved || c_moved || z_moved,
+    )
+}
+
+fn interpolate_command_lists(
+    prev: &CommandList,
+    curr: &CommandList,
+    t: f32,
+) -> Option<(CommandList, bool)> {
+    if prev.commands.len() != curr.commands.len() {
+        return None;
+    }
+    let mut out = CommandList::new();
+    out.commands.reserve(curr.commands.len());
+    let mut any_moved = false;
+
+    for (p, c) in prev.commands.iter().zip(curr.commands.iter()) {
+        match (p, c) {
+            (
+                Command::RenderBitmap {
+                    bitmap: pb,
+                    transform: pt,
+                    region: pr,
+                    ..
+                },
+                Command::RenderBitmap {
+                    bitmap: cb,
+                    transform: ct,
+                    smoothing,
+                    pixel_snapping,
+                    region: cr,
+                },
+            ) if pb == cb && pr == cr => {
+                let (transform, moved) = interpolate_transform(pt, ct, t);
+                any_moved |= moved;
+                out.commands.push(Command::RenderBitmap {
+                    bitmap: cb.clone(),
+                    transform,
+                    smoothing: *smoothing,
+                    pixel_snapping: *pixel_snapping,
+                    region: *cr,
+                });
+            }
+            (
+                Command::RenderShape {
+                    shape: ps,
+                    transform: pt,
+                },
+                Command::RenderShape {
+                    shape: cs,
+                    transform: ct,
+                },
+            ) if Arc::ptr_eq(&ps.0, &cs.0) => {
+                let (transform, moved) = interpolate_transform(pt, ct, t);
+                any_moved |= moved;
+                out.commands.push(Command::RenderShape {
+                    shape: cs.clone(),
+                    transform,
+                });
+            }
+            (
+                Command::RenderStage3D {
+                    bitmap: pb,
+                    transform: pt,
+                },
+                Command::RenderStage3D {
+                    bitmap: cb,
+                    transform: ct,
+                },
+            ) if pb == cb => {
+                let (transform, moved) = interpolate_transform(pt, ct, t);
+                any_moved |= moved;
+                out.commands.push(Command::RenderStage3D {
+                    bitmap: cb.clone(),
+                    transform,
+                });
+            }
+            (
+                Command::DrawRect {
+                    color: pc,
+                    matrix: pm,
+                },
+                Command::DrawRect {
+                    color: cc,
+                    matrix: cm,
+                },
+            ) if pc == cc => {
+                let (matrix, moved) = interpolate_matrix(pm, cm, t);
+                any_moved |= moved;
+                out.commands.push(Command::DrawRect { color: *cc, matrix });
+            }
+            (
+                Command::DrawLine {
+                    color: pc,
+                    matrix: pm,
+                },
+                Command::DrawLine {
+                    color: cc,
+                    matrix: cm,
+                },
+            ) if pc == cc => {
+                let (matrix, moved) = interpolate_matrix(pm, cm, t);
+                any_moved |= moved;
+                out.commands.push(Command::DrawLine { color: *cc, matrix });
+            }
+            (
+                Command::DrawLineRect {
+                    color: pc,
+                    matrix: pm,
+                },
+                Command::DrawLineRect {
+                    color: cc,
+                    matrix: cm,
+                },
+            ) if pc == cc => {
+                let (matrix, moved) = interpolate_matrix(pm, cm, t);
+                any_moved |= moved;
+                out.commands
+                    .push(Command::DrawLineRect { color: *cc, matrix });
+            }
+            (Command::Blend(p_sub, _), Command::Blend(c_sub, c_mode)) => {
+                let (sub, moved) = interpolate_command_lists(p_sub, c_sub, t)?;
+                any_moved |= moved;
+                out.commands.push(Command::Blend(sub, c_mode.clone()));
+            }
+            (
+                Command::RenderAlphaMask {
+                    maskee_commands: pm1,
+                    mask_commands: pm2,
+                },
+                Command::RenderAlphaMask {
+                    maskee_commands: cm1,
+                    mask_commands: cm2,
+                },
+            ) => {
+                let (m1, moved1) = interpolate_command_lists(pm1, cm1, t)?;
+                let (m2, moved2) = interpolate_command_lists(pm2, cm2, t)?;
+                any_moved |= moved1 || moved2;
+                out.commands.push(Command::RenderAlphaMask {
+                    maskee_commands: m1,
+                    mask_commands: m2,
+                });
+            }
+            (Command::PushMask, Command::PushMask) => out.commands.push(Command::PushMask),
+            (Command::ActivateMask, Command::ActivateMask) => {
+                out.commands.push(Command::ActivateMask)
+            }
+            (Command::DeactivateMask, Command::DeactivateMask) => {
+                out.commands.push(Command::DeactivateMask)
+            }
+            (Command::PopMask, Command::PopMask) => out.commands.push(Command::PopMask),
+            _ => return None,
+        }
+    }
+
+    Some((out, any_moved))
+}
+
 #[cfg(test)]
 mod frame_pacing_tests {
     use super::*;
@@ -3460,5 +3807,43 @@ mod frame_pacing_tests {
                 .chunks(2)
                 .all(|pair| pair == [0, 1])
         );
+    }
+
+    #[test]
+    fn interpolate_matrix_handles_motion_static_and_teleports() {
+        let prev = Matrix::translate(Twips::from_pixels(10.0), Twips::from_pixels(20.0));
+        let curr = Matrix::translate(Twips::from_pixels(30.0), Twips::from_pixels(60.0));
+        let (mid, moved) = interpolate_matrix(&prev, &curr, 0.5);
+        assert!(moved);
+        assert!((mid.tx.to_pixels() - 20.0).abs() < 0.2);
+        assert!((mid.ty.to_pixels() - 40.0).abs() < 0.2);
+
+        let (_, static_moved) = interpolate_matrix(&curr, &curr, 0.5);
+        assert!(!static_moved);
+
+        // Teleport > 140px must snap straight to curr.
+        let far = Matrix::translate(Twips::from_pixels(400.0), Twips::from_pixels(20.0));
+        let (snapped, far_moved) = interpolate_matrix(&prev, &far, 0.5);
+        assert!(!far_moved);
+        assert_eq!(snapped, far);
+    }
+
+    #[test]
+    fn interpolate_command_lists_rejects_structural_mismatch() {
+        let mut a = CommandList::new();
+        let mut b = CommandList::new();
+        a.commands.push(Command::DrawRect {
+            color: Color::WHITE,
+            matrix: Matrix::IDENTITY,
+        });
+        assert!(interpolate_command_lists(&a, &b, 0.5).is_none());
+
+        b.commands.push(Command::DrawRect {
+            color: Color::WHITE,
+            matrix: Matrix::translate(Twips::from_pixels(20.0), Twips::ZERO),
+        });
+        let (out, moved) = interpolate_command_lists(&a, &b, 0.5).unwrap();
+        assert!(moved);
+        assert_eq!(out.commands.len(), 1);
     }
 }
