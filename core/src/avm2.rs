@@ -411,6 +411,10 @@ impl<'gc> Avm2<'gc> {
     /// Applies pending worker state changes and dispatches their
     /// `workerState` events. Workers queued by those event handlers are left
     /// for the next call.
+    pub fn has_pending_worker_updates(&self) -> bool {
+        !self.pending_worker_updates.is_empty()
+    }
+
     pub fn update_pending_workers(context: &mut UpdateContext<'gc>) {
         for worker in std::mem::take(&mut context.avm2.pending_worker_updates) {
             worker.update_state(context);

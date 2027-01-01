@@ -385,4 +385,8 @@ impl Surface {
     pub fn size(&self) -> wgpu::Extent3d {
         self.size
     }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
 }

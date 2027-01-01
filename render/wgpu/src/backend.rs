@@ -83,6 +83,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
+    adaptive_filter_budget: bool,
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -281,6 +282,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             chunk_buffers,
             active_frame,
             profiler,
+            adaptive_filter_budget: true,
         })
     }
 
@@ -452,6 +454,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.cab_texture_pool.clear_idle();
         self.offscreen_buffer_pool.clear_idle();
     }
+
+    pub fn notify_scene_change(&mut self) {
+        self.offscreen_texture_pool.clear_idle();
+        self.cab_texture_pool.clear_idle();
+        self.texture_pool.trim_idle_bytes(32 * 1024 * 1024);
+        self.offscreen_buffer_pool.clear_idle();
+    }
+
+    pub fn set_adaptive_filter_budget(&mut self, enabled: bool) {
+        self.adaptive_filter_budget = enabled;
+    }
+
+    pub fn recall_staging_belt(&mut self) {
+        self.active_frame.staging_belt.recall();
+    }
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
@@ -592,6 +609,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let cab_max_samples = self.surface.sample_count();
         let trim_mid_frame = cache_entries.len() > 16;
+        let adaptive_budget = self.adaptive_filter_budget;
+        let mut cab_filter_pixels: u64 = 0;
+        let mut cab_filtered_entries: u32 = 0;
+        const SOFT_FILTER_PIXELS: u64 = 1_500_000;
+        const HARD_FILTER_PIXELS: u64 = 4_000_000;
+        const SOFT_FILTER_ENTRIES: u32 = 48;
+        const HARD_FILTER_ENTRIES: u32 = 96;
+
         for (entry_idx, mut entry) in cache_entries.into_iter().enumerate() {
             let texture = as_texture(&entry.handle);
             let surface = Surface::new_with_max_samples(
@@ -611,6 +636,53 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 }
                 supported
             });
+            if adaptive_budget && !entry.filters.is_empty() {
+                let area = u64::from(texture.texture.width()) * u64::from(texture.texture.height());
+                let over_hard = cab_filter_pixels >= HARD_FILTER_PIXELS
+                    || cab_filtered_entries >= HARD_FILTER_ENTRIES;
+                let over_soft = cab_filter_pixels >= SOFT_FILTER_PIXELS
+                    || cab_filtered_entries >= SOFT_FILTER_ENTRIES;
+                if over_hard && area <= 64 * 64 {
+                    // Under extreme battle particle bursts, skip multi-pass blur shaders on tiny
+                    // particles while keeping stage/bitmap resolution untouched.
+                    entry.filters.retain(|f| {
+                        !matches!(
+                            f,
+                            Filter::BlurFilter(_)
+                                | Filter::GlowFilter(_)
+                                | Filter::DropShadowFilter(_)
+                                | Filter::BevelFilter(_)
+                        )
+                    });
+                } else if over_soft && area <= 96 * 96 {
+                    // Under moderate particle bursts, cap multi-pass blur/glow to 1 pass on small CABs.
+                    for f in &mut entry.filters {
+                        match f {
+                            Filter::BlurFilter(b) if b.num_passes() > 1 => {
+                                b.flags = (b.flags - swf::BlurFilterFlags::PASSES)
+                                    | swf::BlurFilterFlags::from_bits_retain(1 << 3);
+                            }
+                            Filter::GlowFilter(g) if g.num_passes() > 1 => {
+                                g.flags = (g.flags - swf::GlowFilterFlags::PASSES)
+                                    | swf::GlowFilterFlags::from_bits_retain(1);
+                            }
+                            Filter::DropShadowFilter(d) if d.num_passes() > 1 => {
+                                d.flags = (d.flags - swf::DropShadowFilterFlags::PASSES)
+                                    | swf::DropShadowFilterFlags::from_bits_retain(1);
+                            }
+                            Filter::BevelFilter(b) if b.num_passes() > 1 => {
+                                b.flags = (b.flags - swf::BevelFilterFlags::PASSES)
+                                    | swf::BevelFilterFlags::from_bits_retain(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !entry.filters.is_empty() {
+                    cab_filter_pixels = cab_filter_pixels.saturating_add(area);
+                    cab_filtered_entries = cab_filtered_entries.saturating_add(1);
+                }
+            }
             if entry.filters.is_empty() {
                 surface.draw_commands(
                     RenderTargetMode::ExistingWithColor(
@@ -706,25 +778,50 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.active_frame.maybe_flush(&self.descriptors);
         }
 
-        self.surface.draw_commands_and_copy_to(
-            frame_output.view(),
-            RenderTargetMode::FreshWithColor(wgpu::Color {
-                r: f64::from(clear.r) / 255.0,
-                g: f64::from(clear.g) / 255.0,
-                b: f64::from(clear.b) / 255.0,
-                a: f64::from(clear.a) / 255.0,
-            }),
-            &self.descriptors,
-            &mut self.active_frame.staging_belt,
-            &mut self.chunk_buffers,
-            &mut self
-                .profiler
-                .scope("Frame commands", &mut self.active_frame.command_encoder),
-            &self.meshes,
-            commands,
-            LayerRef::None,
-            &mut self.texture_pool,
-        );
+        let clear_color = wgpu::Color {
+            r: f64::from(clear.r) / 255.0,
+            g: f64::from(clear.g) / 255.0,
+            b: f64::from(clear.b) / 255.0,
+            a: f64::from(clear.a) / 255.0,
+        };
+        let direct_tex = frame_output
+            .texture()
+            .filter(|t| t.format() == self.surface.format() && t.size() == self.surface.size())
+            .cloned();
+        if let Some(frame_tex) = direct_tex {
+            let _ = self.surface.draw_commands(
+                RenderTargetMode::ExistingWithColor(
+                    frame_tex,
+                    frame_output.view().clone(),
+                    clear_color,
+                ),
+                &self.descriptors,
+                &self.meshes,
+                commands,
+                &mut self.active_frame.staging_belt,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Frame commands", &mut self.active_frame.command_encoder),
+                LayerRef::None,
+                &mut self.texture_pool,
+            );
+        } else {
+            self.surface.draw_commands_and_copy_to(
+                frame_output.view(),
+                RenderTargetMode::FreshWithColor(clear_color),
+                &self.descriptors,
+                &mut self.active_frame.staging_belt,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Frame commands", &mut self.active_frame.command_encoder),
+                &self.meshes,
+                commands,
+                LayerRef::None,
+                &mut self.texture_pool,
+            );
+        }
         self.profiler
             .resolve_queries(&mut self.active_frame.command_encoder);
         self.active_frame.staging_belt.finish();
@@ -1131,11 +1228,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             &FilterSource::for_entire_texture(&target_texture.texture),
         )?;
 
-        let index = Some(self.active_frame.submit_for_target(
+        let index = self.active_frame.submit_for_target(
             &self.descriptors,
             &texture_target,
             frame_output,
-        ));
+        );
 
         let sync_handle = self.make_queue_sync_handle(
             texture_target,
@@ -1340,7 +1437,7 @@ impl ActiveFrame {
         descriptors: &Descriptors,
         target: &T,
         frame: T::Frame,
-    ) -> SubmissionIndex {
+    ) -> Option<SubmissionIndex> {
         self.draws_since_flush = 0;
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
@@ -1349,13 +1446,15 @@ impl ActiveFrame {
                 .device
                 .create_command_encoder(&Default::default()),
         );
-        let index = target.submit(
+        let index = target.submit_deferred(
             &descriptors.device,
             &descriptors.queue,
             Some(draw_encoder.finish()),
             frame,
         );
-        self.staging_belt.recall();
+        if index.is_some() {
+            self.staging_belt.recall();
+        }
         index
     }
 

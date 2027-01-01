@@ -8,7 +8,7 @@ const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
 const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_THRESHOLD;
 
 /// The maximum number of retessellated shapes to cache per original shape.
-const RETESSELLATION_CACHE_SIZE: usize = 4;
+const RETESSELLATION_CACHE_SIZE: usize = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TessellationCache {

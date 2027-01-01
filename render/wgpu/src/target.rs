@@ -10,6 +10,12 @@ pub trait RenderTargetFrame: Debug {
     fn into_view(self) -> wgpu::TextureView;
 
     fn view(&self) -> &wgpu::TextureView;
+
+    /// Optional underlying texture so `WgpuRenderBackend` can render/resolve MSAA directly into
+    /// the target without an intermediate full-screen resolve texture + copy pass.
+    fn texture(&self) -> Option<&wgpu::Texture> {
+        None
+    }
 }
 
 pub trait RenderTarget: Debug + 'static {
@@ -35,6 +41,18 @@ pub trait RenderTarget: Debug + 'static {
         command_buffers: I,
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex;
+
+    /// Like `submit`, but may defer `queue.submit()` to the host so Ruffle's command buffers
+    /// can be merged with a host post-process/blit pass into a single `vkQueueSubmit`.
+    fn submit_deferred<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        command_buffers: I,
+        frame: Self::Frame,
+    ) -> Option<wgpu::SubmissionIndex> {
+        Some(self.submit(device, queue, command_buffers, frame))
+    }
 }
 
 #[derive(Debug)]

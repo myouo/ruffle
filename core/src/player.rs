@@ -354,6 +354,7 @@ pub struct Player {
     rng: AvmRng,
 
     gc_arena: Rc<RefCell<GcArena>>,
+    gc_deferred: bool,
 
     frame_rate: f64,
     forced_frame_rate: bool,
@@ -629,9 +630,11 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        self.update(|context| {
-            StreamManager::tick(context, dt);
-        });
+        if self.enter_arena(|_, gc_root, _| gc_root.stream_manager.has_active_streams()) {
+            self.update(|context| {
+                StreamManager::tick(context, dt);
+            });
+        }
         self.audio.tick();
     }
 
@@ -2422,8 +2425,14 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        // GC
-        self.gc_arena.borrow_mut().collect_debt();
+        // GC (defer small debt to host idle-slack windows when requested, while still capping
+        // accumulated debt so heavy allocations never stall memory).
+        {
+            let mut arena = self.gc_arena.borrow_mut();
+            if !self.gc_deferred || arena.metrics().allocation_debt() >= 8_192.0 {
+                arena.collect_debt();
+            }
+        }
 
         rval
     }
@@ -2471,8 +2480,39 @@ impl Player {
         })
     }
 
+    /// Control whether small GC debt collection is deferred to host idle-slack windows.
+    pub fn set_gc_deferred(&mut self, deferred: bool) {
+        self.gc_deferred = deferred;
+    }
+
+    /// Collect GC debt during host idle slack between frames.
+    /// Returns `true` if any collection work ran.
+    pub fn collect_gc_idle(&mut self, nudge_debt: f64) -> bool {
+        let mut arena = self.gc_arena.borrow_mut();
+        if arena.metrics().allocation_debt() > 0.0 {
+            arena.collect_debt();
+            return true;
+        }
+        if nudge_debt > 0.0 && arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+            arena.metrics().adjust_debt(nudge_debt);
+            arena.collect_debt();
+            return true;
+        }
+        false
+    }
+
+    /// Hint the GC to pay down a burst of garbage right after a scene change.
+    pub fn gc_scene_hint(&mut self) {
+        let mut arena = self.gc_arena.borrow_mut();
+        arena.metrics().adjust_debt(16_384.0);
+        arena.collect_debt();
+    }
+
     /// Apply worker state changes and dispatch their `workerState` events.
     pub fn update_workers(&mut self) {
+        if !self.enter_arena(|_, gc_root, _| gc_root.avm2.has_pending_worker_updates()) {
+            return;
+        }
         self.update(|context| {
             Avm2::update_pending_workers(context);
         });
@@ -3152,16 +3192,17 @@ impl PlayerBuilder {
                         )
                     });
                     arena.metrics().set_pacing(gc_arena::metrics::Pacing {
-                        sleep_factor: 0.25,
+                        sleep_factor: 0.35,
                         min_sleep: 256,
-                        mark_factor: 0.15,
-                        trace_factor: 0.5,
-                        keep_factor: 0.08,
-                        drop_factor: 0.25,
-                        free_factor: 0.35,
+                        mark_factor: 0.12,
+                        trace_factor: 0.45,
+                        keep_factor: 0.06,
+                        drop_factor: 0.22,
+                        free_factor: 0.32,
                     });
                     Rc::new(RefCell::new(arena))
                 },
+                gc_deferred: false,
             })
         });
 
