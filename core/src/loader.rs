@@ -512,13 +512,38 @@ impl Default for LoadManager<'_> {
 }
 
 /// Background 2-worker SWF decompression pool so zlib/lzma decompression in `SwfMovieData::from_data`
-/// runs off the Flash main thread (outside `player.lock()`) during heavy battle asset bursts.
+/// Offload SWF/image decompression & decoding to dedicated deprioritized worker threads so it
+/// runs off the Flash main thread (outside `player.lock()`) during heavy battle/cold-cache bursts.
+enum PredecodedAsset {
+    Swf(Result<SwfMovieData, swf::error::Error>),
+    Image(ruffle_render::bitmap::Bitmap<'static>),
+    None,
+}
+
+#[cfg(target_os = "linux")]
+fn deprioritize_decode_thread() {
+    unsafe extern "C" {
+        fn setpriority(
+            which: core::ffi::c_int,
+            who: core::ffi::c_uint,
+            prio: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    const PRIO_PROCESS: core::ffi::c_int = 0;
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, 6);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deprioritize_decode_thread() {}
+
 #[cfg(not(target_family = "wasm"))]
-async fn decode_swf_in_background(
+async fn decode_asset_in_background(
     body: Vec<u8>,
     url: String,
     loader_url: Option<String>,
-) -> (Vec<u8>, Option<Result<SwfMovieData, swf::error::Error>>) {
+) -> (Vec<u8>, PredecodedAsset) {
     type Job = Box<dyn FnOnce() + Send + 'static>;
     static DECODE_TX: OnceLock<async_channel::Sender<Job>> = OnceLock::new();
 
@@ -529,6 +554,7 @@ async fn decode_swf_in_background(
             let _ = std::thread::Builder::new()
                 .name(format!("ruffle-swf-decode-{i}"))
                 .spawn(move || {
+                    deprioritize_decode_thread();
                     while let Ok(job) = rx.recv_blocking() {
                         job();
                     }
@@ -539,20 +565,25 @@ async fn decode_swf_in_background(
 
     let (res_tx, res_rx) = async_channel::bounded(1);
     let job: Job = Box::new(move || {
-        let effective = match ContentType::sniff(&body) {
-            ContentType::Swf => Some(body.as_slice()),
-            ContentType::Unknown => None,
-            _ => None,
-        };
-        let decoded = if let Some(slice) = effective {
-            Some(SwfMovieData::from_data(slice, url, loader_url, None))
-        } else if ContentType::sniff(&body) == ContentType::Unknown
-            && let Ok(swz) = extract_swz(&body)
-            && ContentType::sniff(&swz) == ContentType::Swf
-        {
-            Some(SwfMovieData::from_data(&swz, url, loader_url, None))
-        } else {
-            None
+        let decoded = match ContentType::sniff(&body) {
+            ContentType::Swf => {
+                PredecodedAsset::Swf(SwfMovieData::from_data(&body, url, loader_url, None))
+            }
+            ContentType::Png | ContentType::Jpeg | ContentType::Gif | ContentType::JpegXr => {
+                match ruffle_render::utils::decode_define_bits_jpeg(&body, None, None) {
+                    Ok(bitmap) => PredecodedAsset::Image(bitmap),
+                    Err(_) => PredecodedAsset::None,
+                }
+            }
+            ContentType::Unknown => {
+                if let Ok(swz) = extract_swz(&body)
+                    && ContentType::sniff(&swz) == ContentType::Swf
+                {
+                    PredecodedAsset::Swf(SwfMovieData::from_data(&swz, url, loader_url, None))
+                } else {
+                    PredecodedAsset::None
+                }
+            }
         };
         let _ = res_tx.send_blocking((body, decoded));
     });
@@ -563,16 +594,16 @@ async fn decode_swf_in_background(
         return out;
     }
 
-    (Vec::new(), None)
+    (Vec::new(), PredecodedAsset::None)
 }
 
 #[cfg(target_family = "wasm")]
-async fn decode_swf_in_background(
+async fn decode_asset_in_background(
     body: Vec<u8>,
     _url: String,
     _loader_url: Option<String>,
-) -> (Vec<u8>, Option<Result<SwfMovieData, swf::error::Error>>) {
-    (body, None)
+) -> (Vec<u8>, PredecodedAsset) {
+    (body, PredecodedAsset::None)
 }
 
 async fn wait_for_full_response(
@@ -851,13 +882,14 @@ impl<'gc> MovieLoader<'gc> {
                     )?;
                 }
                 Ok((body, url, status, redirected)) => {
-                    // Offload expensive SWF zlib/lzma decompression to background decode workers
-                    // BEFORE acquiring `player.lock()` so the main thread never stalls on battle loads.
+                    // Offload expensive SWF zlib/lzma decompression and PNG/JPEG decoding to
+                    // background decode workers BEFORE acquiring `player.lock()` so the main
+                    // thread never stalls on battle/cold-cache asset bursts.
                     let (body, predecoded) =
-                        decode_swf_in_background(body, url.clone(), loader_url.clone()).await;
+                        decode_asset_in_background(body, url.clone(), loader_url.clone()).await;
                     let player = player.lock().unwrap();
                     match predecoded {
-                        Some(Err(err)) => {
+                        PredecodedAsset::Swf(Err(err)) => {
                             Self::on_error(
                                 player,
                                 handle,
@@ -867,7 +899,7 @@ impl<'gc> MovieLoader<'gc> {
                                 },
                             )?;
                         }
-                        Some(Ok(movie)) => {
+                        PredecodedAsset::Swf(Ok(movie)) => {
                             Self::on_success(
                                 player,
                                 handle,
@@ -877,11 +909,26 @@ impl<'gc> MovieLoader<'gc> {
                                 status,
                                 redirected,
                                 Some(movie),
+                                None,
                             )?;
                         }
-                        None => {
+                        PredecodedAsset::Image(bitmap) => {
+                            Self::on_success(
+                                player,
+                                handle,
+                                loader_url,
+                                body,
+                                url,
+                                status,
+                                redirected,
+                                None,
+                                Some(bitmap),
+                            )?;
+                        }
+                        PredecodedAsset::None => {
                             Self::on_success(
                                 player, handle, loader_url, body, url, status, redirected, None,
+                                None,
                             )?;
                         }
                     }
@@ -965,6 +1012,7 @@ impl<'gc> MovieLoader<'gc> {
         status: u16,
         redirected: bool,
         predecoded_swf: Option<SwfMovieData>,
+        predecoded_image: Option<ruffle_render::bitmap::Bitmap<'static>>,
     ) -> Result<(), Error> {
         player.mutate_with_update_context(|uc| {
             MovieLoader::movie_loader_data(
@@ -976,6 +1024,7 @@ impl<'gc> MovieLoader<'gc> {
                 redirected,
                 loader_url,
                 predecoded_swf,
+                predecoded_image,
             )
         })?;
         Ok(())
@@ -1054,6 +1103,7 @@ impl<'gc> MovieLoader<'gc> {
             0,
             false,
             Some(loader_url),
+            None,
             None,
         )
     }
@@ -1825,6 +1875,7 @@ impl<'gc> MovieLoader<'gc> {
         redirected: bool,
         loader_url: Option<String>,
         predecoded_swf: Option<SwfMovieData>,
+        predecoded_image: Option<ruffle_render::bitmap::Bitmap<'static>>,
     ) -> Result<(), Error> {
         let sniffed_type = if predecoded_swf.is_some() {
             ContentType::Swf
@@ -1837,7 +1888,7 @@ impl<'gc> MovieLoader<'gc> {
             && let Ok(data) = extract_swz(data)
         {
             return Self::movie_loader_data(
-                handle, uc, &data, url, status, redirected, loader_url, None,
+                handle, uc, &data, url, status, redirected, loader_url, None, None,
             );
         }
         let (clip, vm_data) = match uc.load_manager.get_loader(handle) {
@@ -1919,9 +1970,11 @@ impl<'gc> MovieLoader<'gc> {
                 movie
             }
             ContentType::Gif | ContentType::Jpeg | ContentType::JpegXr | ContentType::Png => {
-                let (width, height) =
-                    ruffle_render::utils::decode_define_bits_jpeg_dimensions(data)
-                        .unwrap_or((0, 0));
+                let (width, height) = if let Some(ref bmp) = predecoded_image {
+                    (bmp.width(), bmp.height())
+                } else {
+                    ruffle_render::utils::decode_define_bits_jpeg_dimensions(data).unwrap_or((0, 0))
+                };
                 SwfMovieData::from_loaded_image(url.clone(), from_bytes, length, width, height)
             }
             ContentType::Unknown => SwfMovieData::error_movie(url.clone()),
@@ -2070,19 +2123,22 @@ impl<'gc> MovieLoader<'gc> {
 
                 // This will construct AVM2-side objects even under AVM1, but it doesn't matter,
                 // since Bitmap and BitmapData never have AVM1-side objects.
-                let bitmap = match ruffle_render::utils::decode_define_bits_jpeg(data, None, None) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        tracing::error!("Failed to decode image {:?}: {:?}", url, err);
-                        return MovieLoader::movie_loader_error(
-                            handle,
-                            activation.context,
-                            "Error #2124: Loaded file is an unknown type.",
-                            status,
-                            redirected,
-                            url,
-                        );
-                    }
+                let bitmap = match predecoded_image {
+                    Some(b) => b,
+                    None => match ruffle_render::utils::decode_define_bits_jpeg(data, None, None) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            tracing::error!("Failed to decode image {:?}: {:?}", url, err);
+                            return MovieLoader::movie_loader_error(
+                                handle,
+                                activation.context,
+                                "Error #2124: Loaded file is an unknown type.",
+                                status,
+                                redirected,
+                                url,
+                            );
+                        }
+                    },
                 };
 
                 let transparency = bitmap.format().supports_transparency();

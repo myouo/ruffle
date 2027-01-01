@@ -83,7 +83,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
-    adaptive_filter_budget: bool,
+    filter_budget_level: u8,
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -282,7 +282,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             chunk_buffers,
             active_frame,
             profiler,
-            adaptive_filter_budget: true,
+            filter_budget_level: 1,
         })
     }
 
@@ -463,7 +463,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     }
 
     pub fn set_adaptive_filter_budget(&mut self, enabled: bool) {
-        self.adaptive_filter_budget = enabled;
+        self.set_filter_budget_level(if enabled { 1 } else { 0 });
+    }
+
+    pub fn set_filter_budget_level(&mut self, level: u8) {
+        self.filter_budget_level = level.min(3);
     }
 
     pub fn recall_staging_belt(&mut self) {
@@ -609,13 +613,16 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let cab_max_samples = self.surface.sample_count();
         let trim_mid_frame = cache_entries.len() > 16;
-        let adaptive_budget = self.adaptive_filter_budget;
+        let filter_level = self.filter_budget_level;
         let mut cab_filter_pixels: u64 = 0;
         let mut cab_filtered_entries: u32 = 0;
-        const SOFT_FILTER_PIXELS: u64 = 1_500_000;
-        const HARD_FILTER_PIXELS: u64 = 4_000_000;
-        const SOFT_FILTER_ENTRIES: u32 = 48;
-        const HARD_FILTER_ENTRIES: u32 = 96;
+        let (soft_filter_pixels, hard_filter_pixels, soft_filter_entries, hard_filter_entries, soft_area, hard_area) =
+            match filter_level {
+                0 => (u64::MAX, u64::MAX, u32::MAX, u32::MAX, 0u64, 0u64),
+                1 => (1_500_000u64, 4_000_000u64, 48u32, 96u32, 96 * 96, 64 * 64),
+                2 => (750_000u64, 2_000_000u64, 24u32, 48u32, 128 * 128, 80 * 80),
+                _ => (350_000u64, 1_000_000u64, 12u32, 24u32, 160 * 160, 96 * 96),
+            };
 
         for (entry_idx, mut entry) in cache_entries.into_iter().enumerate() {
             let texture = as_texture(&entry.handle);
@@ -636,13 +643,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 }
                 supported
             });
-            if adaptive_budget && !entry.filters.is_empty() {
+            if filter_level > 0 && !entry.filters.is_empty() {
                 let area = u64::from(texture.texture.width()) * u64::from(texture.texture.height());
-                let over_hard = cab_filter_pixels >= HARD_FILTER_PIXELS
-                    || cab_filtered_entries >= HARD_FILTER_ENTRIES;
-                let over_soft = cab_filter_pixels >= SOFT_FILTER_PIXELS
-                    || cab_filtered_entries >= SOFT_FILTER_ENTRIES;
-                if over_hard && area <= 64 * 64 {
+                let over_hard = cab_filter_pixels >= hard_filter_pixels
+                    || cab_filtered_entries >= hard_filter_entries;
+                let over_soft = cab_filter_pixels >= soft_filter_pixels
+                    || cab_filtered_entries >= soft_filter_entries;
+                if over_hard && area <= hard_area {
                     // Under extreme battle particle bursts, skip multi-pass blur shaders on tiny
                     // particles while keeping stage/bitmap resolution untouched.
                     entry.filters.retain(|f| {
@@ -654,7 +661,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                                 | Filter::BevelFilter(_)
                         )
                     });
-                } else if over_soft && area <= 96 * 96 {
+                } else if over_soft && area <= soft_area {
                     // Under moderate particle bursts, cap multi-pass blur/glow to 1 pass on small CABs.
                     for f in &mut entry.filters {
                         match f {
